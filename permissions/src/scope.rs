@@ -44,9 +44,13 @@ pub(crate) fn validate_operation_scope(
     requested_op: OperationScope,
 ) -> Result<(), PermissionError> {
     let requested = requested_op as u32;
-    if requested == 0 || requested & (requested - 1) != 0 || requested & !KNOWN_OPERATION_MASK != 0 {
+    if requested == 0
+        || requested & (requested - 1) != 0
+        || requested & !KNOWN_OPERATION_MASK != 0
+    {
         return Err(PermissionError::InvalidParam);
     }
+
     if granted_scopes & requested == requested {
         Ok(())
     } else {
@@ -60,30 +64,49 @@ mod tests {
 
     #[test]
     fn permits_each_explicitly_granted_operation() {
-        let granted = OperationScope::FundEscrow as u32 | OperationScope::ConfirmDelivery as u32;
-        assert_eq!(validate_operation_scope(granted, OperationScope::FundEscrow), Ok(()));
-        assert_eq!(validate_operation_scope(granted, OperationScope::ConfirmDelivery), Ok(()));
+        let granted =
+            OperationScope::FundEscrow as u32 | OperationScope::ConfirmDelivery as u32;
+        assert_eq!(
+            validate_operation_scope(granted, OperationScope::FundEscrow),
+            Ok(())
+        );
+        assert_eq!(
+            validate_operation_scope(granted, OperationScope::ConfirmDelivery),
+            Ok(())
+        );
     }
 
     #[test]
     fn rejects_operations_outside_the_granted_mask() {
         assert_eq!(
-            validate_operation_scope(OperationScope::FundEscrow as u32, OperationScope::RaiseDispute),
+            validate_operation_scope(
+                OperationScope::FundEscrow as u32,
+                OperationScope::RaiseDispute
+            ),
             Err(PermissionError::UnauthorizedScope)
         );
     }
 
     #[test]
     fn validates_grant_masks_and_legacy_all_operations() {
-        assert_eq!(validate_granted_scopes(OperationScope::AllOperations as u32), Ok(()));
+        assert_eq!(
+            validate_granted_scopes(OperationScope::AllOperations as u32),
+            Ok(())
+        );
         assert_eq!(validate_granted_scopes(0), Err(PermissionError::InvalidParam));
-        assert_eq!(validate_granted_scopes(0x10), Err(PermissionError::InvalidParam));
+        assert_eq!(
+            validate_granted_scopes(0x10),
+            Err(PermissionError::InvalidParam)
+        );
     }
 
     #[test]
     fn rejects_non_single_bit_requests() {
         assert_eq!(
-            validate_operation_scope(OperationScope::AllOperations as u32, OperationScope::AllOperations),
+            validate_operation_scope(
+                OperationScope::AllOperations as u32,
+                OperationScope::AllOperations
+            ),
             Err(PermissionError::InvalidParam)
         );
     }

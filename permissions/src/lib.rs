@@ -1721,7 +1721,6 @@ impl PermissionsContract {
     /// The record is stored only in temporary storage and expires after the
     /// configured inclusive ledger boundary. Lifetimes are capped at
     /// [`MAX_SESSION_WINDOW_LEDGERS`].
-    /// Grants a session key a temporary, aggregate spend allowance with legacy unrestricted scope.
     pub fn grant_ephemeral_session(
         env: Env,
         owner: Address,
