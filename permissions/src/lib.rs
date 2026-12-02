@@ -34,6 +34,8 @@ pub mod multisig;
 /// Guardian-quorum account recovery (issue #686).
 pub mod recovery;
 mod recurring_quota;
+mod scope;
+pub use scope::OperationScope;
 /// Gas fee sponsorship quota and deduction logic (issues #689, #752).
 pub mod sponsorship;
 /// Ephemeral, bounded spend tickets (issue #688).
@@ -310,6 +312,8 @@ pub enum PermissionError {
     /// A grant was requested with `ttl_ledgers == 0`, which would create an
     /// immediately expired permission (issue #10).
     InvalidTtl = 2433,
+    /// Session key attempted an operation outside its granted operation mask.
+    UnauthorizedScope = 2434,
 }
 
 /// Epoch period for allowance reset logic.
@@ -388,6 +392,7 @@ mod error_code_tests {
         PermissionError::InvalidSignature as u32,
         PermissionError::SessionExpired as u32,
         PermissionError::InvalidTtl as u32,
+        PermissionError::UnauthorizedScope as u32,
     ];
 
     /// Compile-time completeness guard: this `match` has no wildcard arm, so
@@ -446,16 +451,17 @@ mod error_code_tests {
             | RelayerFrozen
             | InvalidSignature
             | SessionExpired
-            | InvalidTtl => err as u32,
+            | InvalidTtl
+            | UnauthorizedScope => err as u32,
         }
     }
 
     #[test]
     fn permission_error_codes_are_unique_and_in_reserved_range() {
-        // 50 = every `PermissionError` variant, each listed exactly once.
+        // 51 = every `PermissionError` variant, each listed exactly once.
         // `exhaustive_permission_error_guard` above fails to compile if a new
         // variant is added without being accounted for here (issue #691).
-        assert_eq!(PERMISSION_ERROR_CODES.len(), 50);
+        assert_eq!(PERMISSION_ERROR_CODES.len(), 51);
         for code in PERMISSION_ERROR_CODES {
             assert!(
                 (2001..=2500).contains(code),
@@ -1630,6 +1636,8 @@ pub enum DataKey {
     /// Admin-frozen relayer flag. When present and `true`, all delegated
     /// spend entry points submitted by this relayer are blocked.
     FrozenRelayer(Address),
+    /// Operation mask attached to an ephemeral session key.
+    EphemeralSessionScope(Address, Address),
 }
 
 /// Computes `current + ttl` as an absolute expiry ledger.
@@ -1713,12 +1721,30 @@ impl PermissionsContract {
     /// The record is stored only in temporary storage and expires after the
     /// configured inclusive ledger boundary. Lifetimes are capped at
     /// [`MAX_SESSION_WINDOW_LEDGERS`].
+    /// Grants a session key a temporary, aggregate spend allowance with legacy unrestricted scope.
     pub fn grant_ephemeral_session(
         env: Env,
         owner: Address,
         config: SessionKeyConfig,
     ) -> Result<(), PermissionError> {
+        Self::grant_ephemeral_session_with_scopes(
+            env,
+            owner,
+            config,
+            OperationScope::AllOperations as u32,
+        )
+    }
+
+    /// Grants an ephemeral session key with an explicit operation allowlist.
+    /// The scope is stored separately so existing temporary session records remain decodable.
+    pub fn grant_ephemeral_session_with_scopes(
+        env: Env,
+        owner: Address,
+        config: SessionKeyConfig,
+        granted_scopes: u32,
+    ) -> Result<(), PermissionError> {
         owner.require_auth();
+        scope::validate_granted_scopes(granted_scopes)?;
 
         if recurring_quota::load(&env, &owner, &config.session_key).is_some() {
             return Err(PermissionError::AlreadyGranted);
@@ -1735,13 +1761,9 @@ impl PermissionsContract {
         if duration > MAX_SESSION_WINDOW_LEDGERS {
             return Err(PermissionError::InvalidParam);
         }
-
-        // Issue #566: expires_at must be a future timestamp so the session
-        // has a valid absolute wall-clock deadline from the moment it is granted.
         if config.expires_at <= env.ledger().timestamp() {
             return Err(PermissionError::SessionExpired);
         }
-
         if let Some(state) = env
             .storage()
             .instance()
@@ -1768,14 +1790,47 @@ impl PermissionsContract {
             .checked_add(ttl_ledgers)
             .ok_or(PermissionError::InvalidExpiry)?;
 
+        let scope_key = DataKey::EphemeralSessionScope(owner, config.session_key.clone());
         env.storage()
             .temporary()
             .set(&key, &EphemeralSessionState { config, spent: 0 });
+        env.storage().temporary().set(&scope_key, &granted_scopes);
         env.storage()
             .temporary()
             .extend_ttl(&key, ttl_ledgers, ttl_ledgers);
+        env.storage()
+            .temporary()
+            .extend_ttl(&scope_key, ttl_ledgers, ttl_ledgers);
 
         Ok(())
+    }
+
+    /// Checks a session key's operation scope before a target contract executes a privileged call.
+    pub fn authorize_session_operation(
+        env: Env,
+        owner: Address,
+        session_key: Address,
+        requested_op: OperationScope,
+    ) -> Result<(), PermissionError> {
+        session_key.require_auth();
+        let key = DataKey::EphemeralSession(owner.clone(), session_key.clone());
+        let session: EphemeralSessionState = env
+            .storage()
+            .temporary()
+            .get(&key)
+            .ok_or(PermissionError::PermissionNotFound)?;
+
+        if env.ledger().sequence() > session.config.valid_until_ledger {
+            return Err(PermissionError::Expired);
+        }
+        verify_session_active(&session.config, env.ledger().timestamp())?;
+
+        let granted_scopes: u32 = env
+            .storage()
+            .temporary()
+            .get(&DataKey::EphemeralSessionScope(owner, session_key))
+            .unwrap_or(OperationScope::AllOperations as u32);
+        scope::validate_operation_scope(granted_scopes, requested_op)
     }
 
     /// Returns the number of attestations currently recorded for `merchant_id`.
