@@ -1,0 +1,8 @@
+impl From<ContractError> for Error {
+    fn from(error: ContractError) -> Self {
+        match error {
+            ContractError::DelegationAlreadyExists => Error::DelegationAlreadyExists,
+            // ...
+        }
+    }
+}
