@@ -53,4 +53,10 @@ pub enum PermissionError {
 
     #[msg("Spend amount must be positive")]
     InvalidAmount,
+
+    #[msg("Sub-delegate cannot exceed parent permissions")]
+    PrivilegeEscalationAttempt,
+
+    #[msg("Maximum sub-delegation depth exceeded")]
+    MaxDelegationDepthExceeded,
 }
