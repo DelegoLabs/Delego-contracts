@@ -163,6 +163,21 @@ pub const PRUNE_EXPIRATION_THRESHOLD_LEDGERS: u32 = 100_000;
 /// `depth_level` must be strictly less than this value to be created.
 pub const MAX_HIERARCHY_DEPTH: u32 = 3;
 
+/// Maximum depth of a sub-delegation chain (issue #571). A delegate may
+/// sub-delegate at most this many levels below the original owner.
+pub const MAX_DELEGATION_DEPTH: u32 = 2;
+
+/// Validates that a sub-delegated scope is a strict subset of the parent
+/// delegate's scope (issue #571). Returns
+/// [`PermissionError::PrivilegeEscalationAttempt`] when the sub-scope contains
+/// any bit not present in the parent scope.
+pub fn validate_sub_delegation(parent_scope: u32, sub_scope: u32) -> Result<(), PermissionError> {
+    if (parent_scope & sub_scope) != sub_scope {
+        return Err(PermissionError::PrivilegeEscalationAttempt);
+    }
+    Ok(())
+}
+
 /// Window, in ledgers, granted to a multi-owner grant's co-signers to approve a
 /// queued spend: 17,280 ledgers is ~24 hours at a 5 s average close time
 /// (issue #377).
@@ -254,6 +269,11 @@ pub enum PermissionError {
     /// Nonce cancellation targets a nonce that was already consumed or
     /// would overflow the nonce counter (issue #297)
     NonceAlreadyUsed = 2413,
+    /// A sub-delegation attempted to grant a scope that is not a subset of
+    /// the parent delegate's scope (issue #571)
+    PrivilegeEscalationAttempt = 2414,
+    /// A sub-delegation would exceed the maximum delegation depth (issue #571)
+    MaxDelegationDepthExceeded = 2415,
     /// Spend attempted before the grant's `not_before_ledger` activation ledger
     GrantNotYetActive = 2414,
     /// Spend attempted outside the delegation's configured business-hour /
@@ -2421,6 +2441,14 @@ impl PermissionsContract {
         if child_depth >= MAX_HIERARCHY_DEPTH {
             return Err(PermissionError::MaxHierarchyDepthExceeded);
         }
+        // Issue #571: enforce the sub-delegation depth cap (max depth 2) and
+        // reject any attempt to escalate scope beyond the parent's scope.
+        if child_depth > MAX_DELEGATION_DEPTH {
+            return Err(PermissionError::MaxDelegationDepthExceeded);
+        }
+        let parent_scope_bits = Self::scope_bits(&env, &parent_owner, &parent_delegate);
+        let child_scope_bits = Self::scope_bits(&env, &parent_delegate, &child_delegate);
+        validate_sub_delegation(parent_scope_bits, child_scope_bits)?;
 
         let requested_expiry = Self::grant_expiry_ledger(&env, ttl_ledgers)?;
         let expires_at_ledger = requested_expiry.min(parent_record.expires_at_ledger);
@@ -2555,6 +2583,27 @@ impl PermissionsContract {
             Err(PermissionError::PermissionNotFound)
         }
     }
+    /// Derives a compact bitmask of the permission's function scope for
+    /// sub-delegation subset checks (issue #571). An unscoped permission is
+    /// represented as all bits set so any child scope is a subset of it.
+    fn scope_bits(env: &Env, owner: &Address, delegate: &Address) -> u32 {
+        match Self::load_scope(env, owner, delegate) {
+            None => u32::MAX,
+            Some(scope) => {
+                let mut bits: u32 = 0;
+                for f in scope.allowed_function_symbols.iter() {
+                    let bytes = f.to_xdr(env);
+                    let mut hash: u32 = 0;
+                    for b in bytes.iter() {
+                        hash = hash.wrapping_mul(31).wrapping_add(b as u32);
+                    }
+                    bits |= 1u32 << (hash % 32);
+                }
+                bits
+            }
+        }
+    }
+
     /// Returns the `depth_level` recorded for the permission keyed by
     /// `(owner, delegate)`, or `0` when no hierarchy metadata exists (i.e.
     /// the permission is a top-level grant).
@@ -7739,6 +7788,48 @@ mod audit_log_page_tests {
 
 #[cfg(test)]
 mod recurring_quota_tests;
+
+/// Tests for sub-delegation scope validation and depth limits (issue #571).
+#[cfg(test)]
+mod sub_delegation_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger};
+
+    #[test]
+    fn validate_sub_delegation_rejects_escalation() {
+        assert_eq!(
+            validate_sub_delegation(0b0011, 0b0111),
+            Err(PermissionError::PrivilegeEscalationAttempt)
+        );
+        assert_eq!(validate_sub_delegation(0b0111, 0b0011), Ok(()));
+        assert_eq!(validate_sub_delegation(0b0111, 0b0111), Ok(()));
+    }
+
+    #[test]
+    fn grant_child_rejects_exceeding_max_delegation_depth() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(100);
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        let owner = Address::generate(&env);
+        let d1 = Address::generate(&env);
+        let d2 = Address::generate(&env);
+        let d3 = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        client.grant(&owner, &d1, &1_000, &100, &merchants, &1_000);
+        client.grant_child(&owner, &d1, &d2, &500, &50, &merchants, &1_000);
+        client.grant_child(&d1, &d2, &d3, &250, &25, &merchants, &1_000);
+
+        let d4 = Address::generate(&env);
+        assert_eq!(
+            client.try_grant_child(&d2, &d3, &d4, &100, &10, &merchants, &1_000),
+            Err(Ok(PermissionError::MaxDelegationDepthExceeded))
+        );
+    }
+}
 
 /// Tests for the non-zero `ttl_ledgers` guard (issue #10).
 #[cfg(test)]
