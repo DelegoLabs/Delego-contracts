@@ -3072,6 +3072,8 @@ mod test {
             PermissionError::LimitBelowSpent as u32,
             PermissionError::ExceedsAllowance as u32,
             PermissionError::NotInitialized as u32,
+            PermissionError::PrivilegeEscalationAttempt as u32,
+            PermissionError::MaxDelegationDepthExceeded as u32,
         ];
 
         let mut seen = std::vec::Vec::<u32>::new();
@@ -3083,7 +3085,7 @@ mod test {
             );
             seen.push(val);
         }
-        assert_eq!(seen.len(), 24, "expected 24 distinct error discriminants");
+        assert_eq!(seen.len(), 26, "expected 26 distinct error discriminants");
     }
 
     #[test]
@@ -3113,6 +3115,8 @@ mod test {
             PermissionError::LimitBelowSpent,
             PermissionError::ExceedsAllowance,
             PermissionError::NotInitialized,
+            PermissionError::PrivilegeEscalationAttempt,
+            PermissionError::MaxDelegationDepthExceeded,
         ];
 
         let mut seen = std::vec::Vec::<u32>::new();
@@ -3126,7 +3130,146 @@ mod test {
             );
             seen.push(serialized);
         }
-        assert_eq!(seen.len(), 24, "expected 24 distinct error variants");
+        assert_eq!(seen.len(), 26, "expected 26 distinct error variants");
+    }
+
+    // ── Issue #571: Permission Delegation Hierarchy ──────────────────────────
+
+    #[test]
+    fn test_sub_delegation_within_parent_scope_succeeds() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let sub_delegate = Address::generate(&env);
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        // Parent scope: bits 0b1111; sub-scope 0b0011 is a strict subset.
+        let parent_scope: u32 = 0b1111;
+        let sub_scope: u32 = 0b0011;
+        assert_eq!(crate::validate_sub_delegation(parent_scope, sub_scope), Ok(()));
+
+        // Grant parent permission with scope, then sub-delegate within scope.
+        let merchants = Vec::<Address>::new(&env);
+        client.grant_with_scope(
+            &owner,
+            &delegate,
+            &1000,
+            &100,
+            &merchants,
+            &10000,
+            &parent_scope,
+        );
+        client.sub_delegate(
+            &owner,
+            &delegate,
+            &sub_delegate,
+            &500,
+            &50,
+            &merchants,
+            &10000,
+            &sub_scope,
+        );
+
+        let depth = client.get_delegation_depth(&owner, &sub_delegate);
+        assert_eq!(depth, 1, "first-level sub-delegate must record depth 1");
+    }
+
+    #[test]
+    fn test_sub_delegation_privilege_escalation_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let sub_delegate = Address::generate(&env);
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        // Parent scope 0b0011; sub-scope 0b0111 is NOT a subset (escalation).
+        let parent_scope: u32 = 0b0011;
+        let sub_scope: u32 = 0b0111;
+        assert_eq!(
+            crate::validate_sub_delegation(parent_scope, sub_scope),
+            Err(PermissionError::PrivilegeEscalationAttempt)
+        );
+
+        let merchants = Vec::<Address>::new(&env);
+        client.grant_with_scope(
+            &owner,
+            &delegate,
+            &1000,
+            &100,
+            &merchants,
+            &10000,
+            &parent_scope,
+        );
+        let res = client.try_sub_delegate(
+            &owner,
+            &delegate,
+            &sub_delegate,
+            &500,
+            &50,
+            &merchants,
+            &10000,
+            &sub_scope,
+        );
+        assert_eq!(res, Err(Ok(PermissionError::PrivilegeEscalationAttempt)));
+    }
+
+    #[test]
+    fn test_sub_delegation_exceeding_max_depth_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let sub_delegate_1 = Address::generate(&env);
+        let sub_delegate_2 = Address::generate(&env);
+        let sub_delegate_3 = Address::generate(&env);
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        let merchants = Vec::<Address>::new(&env);
+        client.grant_with_scope(&owner, &delegate, &1000, &100, &merchants, &10000, &0b1111);
+
+        // Depth 1
+        client.sub_delegate(
+            &owner,
+            &delegate,
+            &sub_delegate_1,
+            &800,
+            &80,
+            &merchants,
+            &10000,
+            &0b0111,
+        );
+        assert_eq!(client.get_delegation_depth(&owner, &sub_delegate_1), 1);
+
+        // Depth 2
+        client.sub_delegate(
+            &owner,
+            &sub_delegate_1,
+            &sub_delegate_2,
+            &600,
+            &60,
+            &merchants,
+            &10000,
+            &0b0011,
+        );
+        assert_eq!(client.get_delegation_depth(&owner, &sub_delegate_2), 2);
+
+        // Depth 3 exceeds max depth (2) → rejected.
+        let res = client.try_sub_delegate(
+            &owner,
+            &sub_delegate_2,
+            &sub_delegate_3,
+            &400,
+            &40,
+            &merchants,
+            &10000,
+            &0b0001,
+        );
+        assert_eq!(res, Err(Ok(PermissionError::MaxDelegationDepthExceeded)));
     }
 
     // --- PermissionUsage & get_permission_usage tests ---
