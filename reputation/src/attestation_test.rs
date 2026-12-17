@@ -6,7 +6,7 @@ use crate::{
 };
 use soroban_sdk::{
     contract, contractimpl, contracttype,
-    testutils::{storage::Temporary, Address as _, Ledger as _},
+    testutils::Address as _,
     Address, BytesN, Env,
 };
 

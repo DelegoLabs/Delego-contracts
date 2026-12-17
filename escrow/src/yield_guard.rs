@@ -43,6 +43,30 @@ pub struct YieldBypassedLowApy {
     pub amount_retained: i128,
 }
 
+/// Emitted under `(escrow, min_yield)` when the minimum yield threshold is
+/// updated by an admin.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MinYieldBpsUpdated {
+    /// New minimum yield in basis points.
+    pub min_bps: u32,
+    /// Admin who performed the update.
+    pub updated_by: Address,
+}
+
+/// Emitted under `(escrow, pool_rate)` when a pool's supply rate is updated
+/// by an admin.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PoolSupplyRateUpdated {
+    /// Pool whose rate was updated.
+    pub pool: Address,
+    /// New supply rate in basis points.
+    pub rate_bps: u32,
+    /// Admin who performed the update.
+    pub updated_by: Address,
+}
+
 #[contracttype]
 #[derive(Clone)]
 enum YieldGuardKey {
@@ -114,6 +138,16 @@ impl EscrowContract {
         env.storage()
             .instance()
             .set(&YieldGuardKey::MinYieldBps, &min_bps);
+        
+        // Emit event for minimum yield threshold update
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("min_yield")),
+            MinYieldBpsUpdated {
+                min_bps,
+                updated_by: admin,
+            },
+        );
+        
         Ok(true)
     }
 
@@ -128,6 +162,8 @@ impl EscrowContract {
     /// - [`EscrowError::Unauthorized`] if `admin` is not an admin.
     /// - [`EscrowError::InvalidYieldConfig`] if `rate_bps` exceeds
     ///   [`MAX_YIELD_RATE_BPS`].
+    /// - [`EscrowError::InvalidAddress`] if `pool` is the zero address or
+    ///   the current contract address.
     pub fn set_pool_supply_rate(
         env: Env,
         admin: Address,
@@ -135,16 +171,33 @@ impl EscrowContract {
         rate_bps: u32,
     ) -> Result<bool, EscrowError> {
         Self::require_admin(&env, &admin)?;
+        
+        // Validate pool address (reject zero-address and current contract)
+        if is_zero_address(&env, &pool) || pool == env.current_contract_address() {
+            return Err(EscrowError::InvalidAddress);
+        }
+        
         if rate_bps > MAX_YIELD_RATE_BPS {
             return Err(EscrowError::InvalidYieldConfig);
         }
-        let key = YieldGuardKey::PoolSupplyRate(pool);
+        let key = YieldGuardKey::PoolSupplyRate(pool.clone());
         env.storage().persistent().set(&key, &rate_bps);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+        
+        // Emit event for pool supply rate update
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("pool_rate")),
+            PoolSupplyRateUpdated {
+                pool,
+                rate_bps,
+                updated_by: admin,
+            },
+        );
+        
         Ok(true)
     }
 
@@ -269,5 +322,54 @@ mod tests {
                 .try_set_pool_supply_rate(&f.admin, &f.pool, &(MAX_YIELD_RATE_BPS + 1)),
             Err(Ok(EscrowError::InvalidYieldConfig))
         );
+    }
+
+    #[test]
+    fn set_pool_supply_rate_rejects_zero_address() {
+        let f = defi_fixture::setup();
+        let zero_address = Address::from_string(&soroban_sdk::String::from_str(
+            &f.env,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+        ));
+        assert_eq!(
+            f.client
+                .try_set_pool_supply_rate(&f.admin, &zero_address, &100),
+            Err(Ok(EscrowError::InvalidAddress))
+        );
+    }
+
+    #[test]
+    fn set_pool_supply_rate_rejects_contract_address() {
+        let f = defi_fixture::setup();
+        let contract_addr = f.contract.clone();
+        assert_eq!(
+            f.client
+                .try_set_pool_supply_rate(&f.admin, &contract_addr, &100),
+            Err(Ok(EscrowError::InvalidAddress))
+        );
+    }
+
+    #[test]
+    fn set_min_yield_bps_emits_event() {
+        let f = defi_fixture::setup();
+        f.client.set_min_yield_bps(&f.admin, &200);
+        
+        let events = f.env.events().all();
+        let event_found = events.iter().any(|(_, topics, _)| {
+            topics == (symbol_short!("escrow"), symbol_short!("min_yield")).into_val(&f.env)
+        });
+        assert!(event_found, "MinYieldBpsUpdated event should be emitted");
+    }
+
+    #[test]
+    fn set_pool_supply_rate_emits_event() {
+        let f = defi_fixture::setup();
+        f.client.set_pool_supply_rate(&f.admin, &f.pool, &300);
+        
+        let events = f.env.events().all();
+        let event_found = events.iter().any(|(_, topics, _)| {
+            topics == (symbol_short!("escrow"), symbol_short!("pool_rate")).into_val(&f.env)
+        });
+        assert!(event_found, "PoolSupplyRateUpdated event should be emitted");
     }
 }
