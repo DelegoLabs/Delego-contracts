@@ -195,3 +195,38 @@ fn get_stake_deposit_ledger_returns_none_then_recorded_ledger() {
     });
     assert_eq!(s.client.get_stake_deposit_ledger(&s.escrow_id), Some(777));
 }
+
+#[test]
+fn over_withdrawal_returns_insufficient_escrow_balance() {
+    let env = Env::default();
+    let s = setup_escrow(&env, 10_000);
+    assert_eq!(
+        s.client
+            .try_check_vault_withdrawal(&s.escrow_id, &0, &10_001),
+        Err(Ok(EscrowError::InsufficientEscrowBalance))
+    );
+    assert_eq!(
+        s.client
+            .try_check_vault_withdrawal(&s.escrow_id, &1_000, &20_000),
+        Err(Ok(EscrowError::InsufficientEscrowBalance))
+    );
+}
+
+#[test]
+fn non_lst_collateral_reflects_remaining_balance_after_partial_release() {
+    let env = Env::default();
+    let s = setup_escrow(&env, 10_000);
+    s.client.partial_release(&s.escrow_id, &s.buyer, &4_000);
+
+    // Remaining principal = 10_000 - 4_000 = 6_000; 6_000 / 3_000 = 2.0.
+    assert_eq!(
+        s.client.get_vault_health_bps(&s.escrow_id, &3_000),
+        Some(20_000)
+    );
+    // Withdrawing more than the remaining 6_000 is an over-withdrawal.
+    assert_eq!(
+        s.client
+            .try_check_vault_withdrawal(&s.escrow_id, &0, &6_001),
+        Err(Ok(EscrowError::InsufficientEscrowBalance))
+    );
+}

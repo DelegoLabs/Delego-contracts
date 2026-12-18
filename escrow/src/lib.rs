@@ -113,6 +113,8 @@ pub mod lst_support;
 pub use lst_support::{LstCollateralRecord, LstWhitelistUpdated};
 /// Health factor floor enforcement for staked escrow vaults (issue #593).
 pub mod vault_safety;
+pub mod gas_surcharge;
+pub mod fee_calculation;
 pub use vault_safety::{assert_vault_health, HealthFactorWarning};
 
 mod admin_actions;
@@ -2543,6 +2545,10 @@ pub enum DataKey {
 // | 624 | LstCollateralNotFound | next major |
 // | 625 | LstCollateralAlreadyRecorded | next major |
 // | 626 | UnsafeHealthFactor | next major |
+// | 627 | SurchargeNotFound | next major |
+// | 628 | SurchargeAlreadyClaimed | next major |
+// | 629 | SurchargeUnauthorizedClaimer | next major |
+// | 630 | SurchargeClaimWindowExpired | next major |
 //
 // # Allocating new variants
 //
@@ -2893,6 +2899,14 @@ pub enum EscrowError {
     /// The operation would push a staked vault's health factor
     /// (`collateral_value / debt_value`) below the 1.25 floor (issue #593).
     UnsafeHealthFactor = 626,
+    /// No priority surcharge is recorded for the escrow (issue #840).
+    SurchargeNotFound = 627,
+    /// The priority surcharge has already been claimed (issue #840).
+    SurchargeAlreadyClaimed = 628,
+    /// The caller is not the relayer the surcharge was recorded for (issue #840).
+    SurchargeUnauthorizedClaimer = 629,
+    /// The surcharge claim falls outside the target ledger window (issue #840).
+    SurchargeClaimWindowExpired = 630,
     /// Milestone schedule is empty, too long, has duplicate ids, non-positive
     /// amounts, pre-completed entries, or an overflowing total.
     InvalidMilestoneSchedule = 470,
@@ -3175,6 +3189,10 @@ impl_escrow_error_try_from! {
     624 => LstCollateralNotFound,
     625 => LstCollateralAlreadyRecorded,
     626 => UnsafeHealthFactor,
+    627 => SurchargeNotFound,
+    628 => SurchargeAlreadyClaimed,
+    629 => SurchargeUnauthorizedClaimer,
+    630 => SurchargeClaimWindowExpired,
     470 => InvalidMilestoneSchedule,
     471 => MilestoneNotFound,
     472 => MilestoneAlreadyReleased,
@@ -6963,8 +6981,8 @@ impl EscrowContract {
     }
 
     /// Resolve the current collateral value for `escrow_id` (using live LST
-    /// share valuation when LST collateral is locked, otherwise the escrowed
-    /// principal amount).
+    /// share valuation when LST collateral is locked, otherwise the remaining
+    /// escrowed principal `amount - released_amount - refunded_amount`).
     fn vault_collateral_value(env: &Env, escrow_id: u64) -> Result<i128, EscrowError> {
         if let Some(lst) = lst_support::collateral(env, escrow_id) {
             let rate = lst_support::exchange_rate(env, &lst.lst_token_address)?;
@@ -6975,7 +6993,13 @@ impl EscrowContract {
             .persistent()
             .get(&DataKey::Escrow(escrow_id))
             .ok_or(EscrowError::NotFound)?;
-        Ok(record.amount)
+        // Value only the principal still held: partial releases and refunds
+        // have already left the escrow and no longer back the vault.
+        record
+            .amount
+            .checked_sub(record.released_amount)
+            .and_then(|v| v.checked_sub(record.refunded_amount))
+            .ok_or(EscrowError::MathOverflow)
     }
 
     /// Compute the current health factor (in basis points, where `10_000` = 1.0)
