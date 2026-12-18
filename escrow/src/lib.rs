@@ -75,7 +75,10 @@ pub use amm_router::{AmmPoolPair, AmmRouteExecuted, AmmRouteHop};
 
 /// Emergency detach of compromised external DeFi pools (issue #597).
 pub mod emergency_unwind;
-pub use emergency_unwind::{DefiPoolDetachApproved, DefiPoolDetachedEvent, EmergencyUnwindTrait};
+pub use emergency_unwind::{
+    DefiPoolDetachApproved, DefiPoolDetachedEvent, DefiPoolReattachApproved, DefiPoolReattachedEvent,
+    EmergencyUnwindTrait, StrandedPrincipalReconciledEvent,
+};
 
 /// Minimum yield threshold guard for escrow staking (issue #596).
 pub mod yield_guard;
@@ -6363,14 +6366,43 @@ impl EscrowContract {
         // after the swap execution (issue #599).
         token_safety::revoke_allowance_safe(&env, &record.token, &router);
 
+        // Refund the unused source allowance (issue #843): the route was
+        // allowed to spend up to `max_input_amount` (capped at what the
+        // escrow still holds); whatever it did not consume goes back to the
+        // buyer and is booked as refunded.
+        let max_source_amount = bounds.max_input_amount.min(remaining);
+        path_payment::resolve_path_payment(
+            &env,
+            &PathPaymentArgs {
+                order_id: escrow_id,
+                source_token: record.token.clone(),
+                destination_token: destination_token.clone(),
+                max_source_amount,
+                expected_destination_amount: result.output_amount,
+                min_destination_amount: bounds.min_output_amount,
+            },
+            &record.buyer,
+            result.input_amount,
+            result.output_amount,
+        )?;
+        let surplus = max_source_amount - result.input_amount;
+
         record.released_amount = record
             .released_amount
             .checked_add(result.input_amount)
             .ok_or(EscrowError::InsufficientEscrowBalance)?;
+        record.refunded_amount = record
+            .refunded_amount
+            .checked_add(surplus)
+            .ok_or(EscrowError::InsufficientEscrowBalance)?;
         let new_remaining = record.amount - record.released_amount - record.refunded_amount;
         let fully_released = new_remaining == 0;
         if fully_released {
-            record.status = EscrowStatus::Released;
+            record.status = if record.refunded_amount > 0 {
+                EscrowStatus::SettledWithPartialRefund
+            } else {
+                EscrowStatus::Released
+            };
         }
         record.updated_at = env.ledger().timestamp();
         env.storage().persistent().set(&key, &record);
@@ -15738,6 +15770,33 @@ mod fee_tier_tests {
     }
 
     #[test]
+    fn governance_fee_tiers_apply_to_compute_fee_amount() {
+        let env = Env::default();
+        let (client, admin, buyer, seller, token, _) = setup(&env);
+        let token_client = TokenClient::new(&env, &token);
+        crate::admin_actions_test::approve(
+            &env,
+            &client,
+            &admin,
+            AdminAction::FeeTiers(soroban_sdk::vec![
+                &env,
+                FeeTierConfig {
+                    volume_threshold_stroops: 0,
+                    fee_basis_points: 100,
+                },
+            ]),
+        );
+
+        // The timelocked table is the canonical one read by fee computation.
+        assert_eq!(client.get_volume_fee_tiers(), soroban_sdk::vec![&env, tier(0, 100)]);
+        assert_eq!(client.get_effective_fee_bps(&seller), 100);
+
+        deposit_and_release(&env, &client, &buyer, &seller, &token, 1_000, 1);
+        // 100 bps of 1000 = 10 fee; seller nets 990.
+        assert_eq!(token_client.balance(&seller), 990);
+    }
+
+    #[test]
     fn merchant_below_first_threshold_pays_base_fee() {
         let env = Env::default();
         let (client, admin, buyer, seller, token, _) = setup(&env);
@@ -16864,6 +16923,28 @@ mod path_slippage_tests {
             f.client.get_escrow(&f.escrow_id).status,
             EscrowStatus::Refunded
         );
+    }
+
+    #[test]
+    fn unused_path_payment_source_is_refunded_to_the_buyer() {
+        let env = Env::default();
+        let f = setup(&env);
+        commit_bounds(&f, 500, 1_000);
+        // The route only consumes 800 of the 1_000 source ceiling.
+        f.router_client.set_input_skew(&8_000);
+        let route = f.direct_route(&env);
+
+        let result = f
+            .client
+            .execute_path_payment(&f.escrow_id, &f.buyer, &f.router, &route);
+        assert_eq!(result.input_amount, 800);
+
+        let record = f.client.get_escrow(&f.escrow_id);
+        assert_eq!(record.released_amount, 800);
+        assert_eq!(record.refunded_amount, 200);
+        assert_eq!(record.status, EscrowStatus::SettledWithPartialRefund);
+        assert_eq!(f.source_balance(&env, &f.buyer), 9_200);
+        assert_eq!(f.source_balance(&env, &f.contract_id), 0);
     }
 
     #[test]
