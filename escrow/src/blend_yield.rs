@@ -1,11 +1,10 @@
 //! Opt-in, per-escrow accounting over Blend's non-collateral supply positions.
 //! Failed pool calls or principal shortfalls abort the enclosing transaction.
 use crate::checkpoint::{self, CheckpointError};
-use delego_interfaces::blend::{underlying, BlendPoolClient, Request, SUPPLY, WITHDRAW};
+use crate::blend::{self, BlendLendingPool, BlendLendingPoolTrait};
+use delego_interfaces::blend::underlying;
 use soroban_sdk::{
-    auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
-    contracterror, contracttype, panic_with_error, symbol_short, token, vec, Address, Env, IntoVal,
-    Map, Symbol, TryFromVal, Val,
+    contracterror, contracttype, panic_with_error, symbol_short, token, Address, Env,
 };
 
 pub(crate) const PERSISTENT_BUMP_THRESHOLD: u32 = 17_280;
@@ -143,24 +142,12 @@ pub fn configure(env: &Env, id: u64, value: YieldBearingEscrowConfig) {
     bump(env, &Key::BlendConfig(id));
 }
 
-fn field<T: TryFromVal<Env, Val>>(env: &Env, map: &Map<Symbol, Val>, name: &str) -> T {
-    let value = map
-        .get(Symbol::new(env, name))
-        .unwrap_or_else(|| fail(env, BlendYieldError::InvalidPool));
-    T::try_from_val(env, &value).unwrap_or_else(|_| fail(env, BlendYieldError::InvalidPool))
-}
-
-fn reserve(env: &Env, pool: &BlendPoolClient, asset: &Address) -> (u32, i128) {
-    let value = pool.get_reserve(asset);
-    let actual: Address = field(env, &value, "asset");
-    let cfg: Map<Symbol, Val> = field(env, &value, "config");
-    let data: Map<Symbol, Val> = field(env, &value, "data");
-    let index = field(env, &cfg, "index");
-    let rate: i128 = field(env, &data, "b_rate");
-    if actual != *asset || rate <= 0 {
-        fail(env, BlendYieldError::InvalidPool);
-    }
-    (index, rate)
+/// Map a [`BlendLendingPool`] adapter error onto this module's error space.
+fn adapter<T>(env: &Env, result: Result<T, crate::EscrowError>) -> T {
+    result.unwrap_or_else(|error| match error {
+        crate::EscrowError::MathOverflow => fail(env, BlendYieldError::MathOverflow),
+        _ => fail(env, BlendYieldError::InvalidPool),
+    })
 }
 
 /// Supply only this escrow's actual deposit. Never borrows or supplies collateral.
@@ -183,50 +170,13 @@ pub fn fund(env: &Env, id: u64, asset: &Address, amount: i128) {
     if amount <= 0 {
         fail(env, BlendYieldError::InvalidConfig);
     }
-    let owner = env.current_contract_address();
-    let pool = BlendPoolClient::new(env, &cfg.lending_pool_contract);
-    let (index, _) = reserve(env, &pool, asset);
-    let before = pool.get_positions(&owner);
-    let previous = before.supply.get(index).unwrap_or(0);
-    let token = token::Client::new(env, asset);
-    let balance = token.balance(&owner);
-    // The direct pool invocation is authorized by Soroban automatically.
-    // Authorize only its exact nested token transfer, never an open allowance.
-    env.authorize_as_current_contract(vec![
+    // All pool interaction goes through the single Blend adapter, which
+    // verifies position/balance deltas and revokes any allowance afterwards.
+    let (index, _) = adapter(env, blend::reserve_of(env, &cfg.lending_pool_contract, asset));
+    let shares = adapter(
         env,
-        InvokerContractAuthEntry::Contract(SubContractInvocation {
-            context: ContractContext {
-                contract: asset.clone(),
-                fn_name: symbol_short!("transfer"),
-                args: (owner.clone(), cfg.lending_pool_contract.clone(), amount).into_val(env),
-            },
-            sub_invocations: vec![env],
-        }),
-    ]);
-    let after = pool.submit(
-        &owner,
-        &owner,
-        &owner,
-        &vec![
-            env,
-            Request {
-                request_type: SUPPLY,
-                address: asset.clone(),
-                amount,
-            },
-        ],
+        BlendLendingPool::supply_to_pool(env, &cfg.lending_pool_contract, asset, amount),
     );
-    let shares = checked(
-        env,
-        after.supply.get(index).unwrap_or(0).checked_sub(previous),
-    );
-    if shares <= 0
-        || before.liabilities != after.liabilities
-        || before.collateral != after.collateral
-        || checked(env, balance.checked_sub(token.balance(&owner))) != amount
-    {
-        fail(env, BlendYieldError::InvalidPool);
-    }
     env.storage().persistent().set(
         &key,
         &Position {
@@ -284,8 +234,8 @@ pub fn redeem(env: &Env, id: u64) {
         return;
     }
     let owner = env.current_contract_address();
-    let pool = BlendPoolClient::new(env, &cfg.lending_pool_contract);
-    let (index, rate) = reserve(env, &pool, &position.token);
+    let pool = &cfg.lending_pool_contract;
+    let (index, rate) = adapter(env, blend::reserve_of(env, pool, &position.token));
     if index != position.index {
         fail(env, BlendYieldError::InvalidPool);
     }
@@ -293,40 +243,25 @@ pub fn redeem(env: &Env, id: u64) {
     if quoted < position.principal {
         fail(env, BlendYieldError::PrincipalShortfall);
     }
-    let before = pool.get_positions(&owner);
-    let previous = before.supply.get(index).unwrap_or(0);
+    let previous = adapter(env, blend::supply_shares(env, pool, index));
     if previous < position.shares {
         fail(env, BlendYieldError::InvalidPool);
     }
-    let token = token::Client::new(env, &position.token);
-    let balance = token.balance(&owner);
-    let after = pool.submit(
-        &owner,
-        &owner,
-        &owner,
-        &vec![
-            env,
-            Request {
-                request_type: WITHDRAW,
-                address: position.token.clone(),
-                amount: quoted,
-            },
-        ],
+    let received = adapter(
+        env,
+        BlendLendingPool::withdraw_from_pool(env, pool, &position.token, position.shares),
     );
     let burnt = checked(
         env,
-        previous.checked_sub(after.supply.get(index).unwrap_or(0)),
+        previous.checked_sub(adapter(env, blend::supply_shares(env, pool, index))),
     );
-    let received = checked(env, token.balance(&owner).checked_sub(balance));
-    if burnt != position.shares
-        || before.liabilities != after.liabilities
-        || before.collateral != after.collateral
-    {
+    if burnt != position.shares {
         fail(env, BlendYieldError::InvalidPool);
     }
     if received < position.principal {
         fail(env, BlendYieldError::PrincipalShortfall);
     }
+    let token = token::Client::new(env, &position.token);
     let interest = checked(env, received.checked_sub(position.principal));
     checkpoint::unstake(env, &cfg.lending_pool_contract, id, position.shares)
         .unwrap_or_else(|error| checkpoint_fail(env, error));

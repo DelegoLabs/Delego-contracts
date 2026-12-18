@@ -329,6 +329,8 @@ impl EscrowContract {
     /// - [`EscrowError::InvalidSwapConfig`] — empty, too long, or discontinuous
     ///   route, or a slippage cap above [`MAX_ROUTE_SLIPPAGE_BPS`].
     /// - [`EscrowError::PoolNotFound`] — a hop uses an unregistered pool.
+    /// - [`EscrowError::TokenNotWhitelisted`] — a route token is not allowlisted.
+    /// - [`EscrowError::ReentrancyDetected`] — called while the guard is held.
     /// - [`EscrowError::SwapRouterCallFailed`] — a pool call failed or did not
     ///   consume exactly the hop input.
     /// - [`EscrowError::SlippageExceeded`] — a hop or the full route fell
@@ -345,37 +347,54 @@ impl EscrowContract {
         max_slippage_bps: u32,
     ) -> Result<i128, EscrowError> {
         payer.require_auth();
-        if is_zero_address(&env, &recipient) {
-            return Err(EscrowError::InvalidAddress);
-        }
-        if amount_in <= 0 {
-            return Err(EscrowError::InvalidAmount);
-        }
-        let (input_token, output_token) = validate_route(&env, &route)?;
+        with_reentrancy_guard(&env, || -> Result<i128, EscrowError> {
+            if is_zero_address(&env, &recipient) {
+                return Err(EscrowError::InvalidAddress);
+            }
+            if amount_in <= 0 {
+                return Err(EscrowError::InvalidAmount);
+            }
+            let (input_token, output_token) = validate_route(&env, &route)?;
+            // Every token touched by the route (input, intermediates and final
+            // output) must be on the admin-managed allowlist.
+            for hop in route.iter() {
+                if !Self::is_token_allowed(env.clone(), hop.input_token.clone())
+                    || !Self::is_token_allowed(env.clone(), hop.output_token.clone())
+                {
+                    return Err(EscrowError::TokenNotWhitelisted);
+                }
+            }
 
-        let me = env.current_contract_address();
-        let input_client = token::Client::new(&env, &input_token);
-        let balance_before = input_client.balance(&me);
-        input_client.transfer(&payer, &me, &amount_in);
-        let received =
-            verify_received_deposit_delta(&env, &input_client, &me, balance_before, amount_in)?;
+            let me = env.current_contract_address();
+            let input_client = token::Client::new(&env, &input_token);
+            let balance_before = input_client.balance(&me);
+            input_client.transfer(&payer, &me, &amount_in);
+            let received = verify_received_deposit_delta(
+                &env,
+                &input_client,
+                &me,
+                balance_before,
+                amount_in,
+            )?;
 
-        let amount_out = execute_route(&env, &route, received, expected_output, max_slippage_bps)?;
-        token::Client::new(&env, &output_token).transfer(&me, &recipient, &amount_out);
+            let amount_out =
+                execute_route(&env, &route, received, expected_output, max_slippage_bps)?;
+            token_transfer::safe_token_transfer(&env, &output_token, &recipient, amount_out)?;
 
-        env.events().publish(
-            (symbol_short!("escrow"), symbol_short!("amm_route")),
-            AmmRouteExecuted {
-                payer,
-                recipient,
-                input_token,
-                output_token,
-                amount_in: received,
-                amount_out,
-                hops: route.len(),
-            },
-        );
-        Ok(amount_out)
+            env.events().publish(
+                (symbol_short!("escrow"), symbol_short!("amm_route")),
+                AmmRouteExecuted {
+                    payer: payer.clone(),
+                    recipient: recipient.clone(),
+                    input_token,
+                    output_token,
+                    amount_in: received,
+                    amount_out,
+                    hops: route.len(),
+                },
+            );
+            Ok(amount_out)
+        })
     }
 }
 
@@ -495,6 +514,9 @@ mod tests {
         StellarAssetClient::new(&env, &jpyc).mint(&usdc_jpyc, &1_000_000_000_000);
         client.register_amm_pool(&admin, &eurc_usdc, &eurc, &usdc);
         client.register_amm_pool(&admin, &usdc_jpyc, &usdc, &jpyc);
+        for t in [&eurc, &usdc, &jpyc] {
+            client.add_token(&admin, t);
+        }
 
         let payer = Address::generate(&env);
         StellarAssetClient::new(&env, &eurc).mint(&payer, &10_000);
@@ -764,5 +786,41 @@ mod tests {
             route_output_floor(i128::MAX, 1_000),
             Err(EscrowError::MathOverflow)
         );
+    }
+
+    #[test]
+    fn disallowed_route_token_is_rejected() {
+        let f = setup();
+        // Removing the intermediate token from the allowlist blocks the route.
+        f.client.remove_token(&f.admin, &f.usdc);
+        let result = f.client.try_route_amm_payment(
+            &f.payer,
+            &f.merchant,
+            &1_000,
+            &eurc_to_jpyc(&f),
+            &162_000,
+            &50,
+        );
+        assert_eq!(result, Err(Ok(EscrowError::TokenNotWhitelisted)));
+        assert_eq!(balance(&f.env, &f.eurc, &f.payer), 10_000);
+    }
+
+    #[test]
+    fn reentrant_route_is_rejected() {
+        let f = setup();
+        let route = eurc_to_jpyc(&f);
+        f.env.as_contract(&f.contract, || {
+            let _guard = ReentrancyGuardHandle::acquire(&f.env).unwrap();
+            let result = EscrowContract::route_amm_payment(
+                f.env.clone(),
+                f.payer.clone(),
+                f.merchant.clone(),
+                1_000,
+                route.clone(),
+                162_000,
+                50,
+            );
+            assert_eq!(result, Err(EscrowError::ReentrancyDetected));
+        });
     }
 }
