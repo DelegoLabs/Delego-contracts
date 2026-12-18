@@ -782,8 +782,10 @@ fn collect_error_codes<T>() -> std::vec::Vec<u32>
 where
     T: TryFrom<InvokeError>,
 {
-    // Scan the full allocated space: 1_000..=5_999 covers all five contracts.
-    // We also include 0..=999 for any legacy codes still present.
+    // Scan 0..=9_999 so every variant of every enum is discovered
+    // dynamically -- newly added variants (e.g. PermissionError 2001..=2500,
+    // ReputationError 3001..=3046, DelegationError 4001..=4032,
+    // MarketplaceError 5001..=5065+) are covered without editing a list.
     (0..=9_999u32)
         .filter(|&code| T::try_from(InvokeError::Contract(code)).is_ok())
         .collect()
@@ -822,6 +824,8 @@ fn test_error_codes_are_unique_across_contracts() {
         }
     }
 }
+
+#[test]
 fn test_error_codes_are_in_allocated_ranges() {
     // Each contract's codes must fall strictly within its assigned range.
     let contract_codes: &[(&str, std::vec::Vec<u32>, u32, u32)] = &[
@@ -866,6 +870,24 @@ fn test_error_codes_are_in_allocated_ranges() {
     }
 }
 
+/// Guards against the dynamic scan silently missing a whole block of codes:
+/// each contract's enum must expose its first allocated code.
+#[test]
+fn test_error_code_scan_covers_each_contract_range() {
+    let first_codes = [
+        ("permissions", collect_error_codes::<PermissionError>(), 2_001u32),
+        ("reputation", collect_error_codes::<ReputationError>(), 3_001),
+        ("delegation", collect_error_codes::<DelegationError>(), 4_001),
+        ("marketplace", collect_error_codes::<MarketplaceError>(), 5_001),
+    ];
+    for (name, codes, first) in &first_codes {
+        assert!(
+            codes.contains(first),
+            "{name} error scan must include its first allocated code {first}"
+        );
+    }
+}
+
 #[test]
 fn test_error_code_ranges_are_pairwise_disjoint() {
     // Verify the ALLOCATED ranges themselves do not overlap.
@@ -891,7 +913,6 @@ proptest! {
         let t = TestEnv::setup();
         let escrow = EscrowContractClient::new(&t.env, &t.escrow_contract_id);
         let token = soroban_sdk::token::Client::new(&t.env, &t.token_contract_id);
-        let asset_admin = soroban_sdk::token::StellarAssetClient::new(&t.env, &t.token_contract_id);
         let mut current: Option<u64> = None;
         let mut next_order = 1u32;
 

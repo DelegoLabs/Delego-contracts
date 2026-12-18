@@ -9,7 +9,7 @@
 // With `overflow-checks = true` active in `[profile.test]`, any unwrapped wrapping would
 // cause a panic — confirming that the build flag is actually enforced.
 
-use super::*;
+use crate::{calculate_fee_and_yield, calculate_fee_with_minimum, calculate_yield, EscrowError};
 
 // ─────────────────────────────────────────────────────────────────────────────
 // calculate_fee_and_yield — basis-point multiplication
@@ -136,17 +136,20 @@ fn fee_with_minimum_overflow_returns_error() {
 // Overflow-checks build flag verification
 // ─────────────────────────────────────────────────────────────────────────────
 
-/// Confirms that `overflow-checks = true` is active in this build profile by
-/// verifying that a plain checked-arithmetic call on a sentinel value behaves
-/// as expected.  This is an indirect verification: if the build flag were
-/// absent, overflow_checks_enabled() would return false and the test would
-/// fail, signalling that the profile was misconfigured.
+/// Confirms that `overflow-checks = true` is active in this build profile.
+///
+/// `cfg!(overflow_checks)` is unstable (E0658), so instead this performs a
+/// plain (unchecked-syntax) `i128` addition that overflows at runtime. With
+/// `overflow-checks = true` in `[profile.test]` the addition must panic with
+/// "attempt to add with overflow"; if the flag were missing the value would
+/// silently wrap and this test would fail (issue #536).
 #[test]
+#[should_panic(expected = "attempt to add with overflow")]
 fn overflow_checks_are_enabled_in_test_profile() {
-    // Rust's core exposes `cfg!(overflow_checks)` to test the active flag.
-    assert!(
-        cfg!(overflow_checks),
-        "overflow-checks must be true in [profile.test] (issue #536); \
-         add `overflow-checks = true` under [profile.test] in root Cargo.toml",
-    );
+    // `black_box` prevents the compiler from const-folding the overflow into
+    // a compile-time error.
+    let max = core::hint::black_box(i128::MAX);
+    let wrapped = max + core::hint::black_box(1i128);
+    // Only reached when overflow checks are disabled.
+    core::hint::black_box(wrapped);
 }

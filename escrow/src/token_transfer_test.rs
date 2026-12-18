@@ -1,7 +1,7 @@
 #![cfg(test)]
 
 use soroban_sdk::{
-    contract, contracterror, contractimpl, panic_with_error,
+    contract, contracterror, contractimpl,
     testutils::Address as _,
     token::{StellarAssetClient, TokenClient},
     Address, Env,
@@ -26,75 +26,125 @@ pub enum FakeSacError {
 
 // --- Mock tokens -----------------------------------------------------------
 
-#[contract]
-pub struct VoidToken;
-#[contractimpl]
-impl VoidToken {
-    pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) {}
-}
+// Each mock lives in its own private submodule: `#[contractimpl]` emits
+// module-level `__transfer` / `__SPEC_XDR_FN_TRANSFER` items per contract,
+// so sharing one scope causes E0428 duplicate-definition errors.
 
-#[contract]
-pub struct BoolTrueToken;
-#[contractimpl]
-impl BoolTrueToken {
-    pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) -> bool {
-        true
+mod void_token {
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    #[contract]
+    pub struct VoidToken;
+    #[contractimpl]
+    impl VoidToken {
+        pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) {}
     }
 }
 
-#[contract]
-pub struct BoolFalseToken;
-#[contractimpl]
-impl BoolFalseToken {
-    pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) -> bool {
-        false
+mod bool_true_token {
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    #[contract]
+    pub struct BoolTrueToken;
+    #[contractimpl]
+    impl BoolTrueToken {
+        pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) -> bool {
+            true
+        }
     }
 }
 
-#[contract]
-pub struct PanicToken;
-#[contractimpl]
-impl PanicToken {
-    pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) {
-        panic!("insufficient balance");
+mod bool_false_token {
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    #[contract]
+    pub struct BoolFalseToken;
+    #[contractimpl]
+    impl BoolFalseToken {
+        pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) -> bool {
+            false
+        }
     }
 }
 
-#[contract]
-pub struct AllowanceExceededToken;
-#[contractimpl]
-impl AllowanceExceededToken {
-    pub fn transfer(e: Env, _from: Address, _to: Address, _amount: i128) {
-        panic_with_error!(&e, FakeSacError::Allowance);
+mod panic_token {
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    #[contract]
+    pub struct PanicToken;
+    #[contractimpl]
+    impl PanicToken {
+        pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) {
+            panic!("insufficient balance");
+        }
     }
 }
 
-#[contract]
-pub struct FrozenTrustlineToken;
-#[contractimpl]
-impl FrozenTrustlineToken {
-    pub fn transfer(e: Env, _from: Address, _to: Address, _amount: i128) {
-        panic_with_error!(&e, FakeSacError::BalanceDeauthorized);
+mod allowance_exceeded_token {
+    use super::FakeSacError;
+    use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env};
+
+    #[contract]
+    pub struct AllowanceExceededToken;
+    #[contractimpl]
+    impl AllowanceExceededToken {
+        pub fn transfer(e: Env, _from: Address, _to: Address, _amount: i128) {
+            panic_with_error!(&e, FakeSacError::Allowance);
+        }
     }
 }
 
-#[contract]
-pub struct MissingTrustlineToken;
-#[contractimpl]
-impl MissingTrustlineToken {
-    pub fn transfer(e: Env, _from: Address, _to: Address, _amount: i128) {
-        panic_with_error!(&e, FakeSacError::TrustlineMissing);
+mod frozen_trustline_token {
+    use super::FakeSacError;
+    use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env};
+
+    #[contract]
+    pub struct FrozenTrustlineToken;
+    #[contractimpl]
+    impl FrozenTrustlineToken {
+        pub fn transfer(e: Env, _from: Address, _to: Address, _amount: i128) {
+            panic_with_error!(&e, FakeSacError::BalanceDeauthorized);
+        }
     }
 }
 
-#[contract]
-pub struct WeirdReturnToken;
-#[contractimpl]
-impl WeirdReturnToken {
-    pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) -> u32 {
-        1
+mod missing_trustline_token {
+    use super::FakeSacError;
+    use soroban_sdk::{contract, contractimpl, panic_with_error, Address, Env};
+
+    #[contract]
+    pub struct MissingTrustlineToken;
+    #[contractimpl]
+    impl MissingTrustlineToken {
+        pub fn transfer(e: Env, _from: Address, _to: Address, _amount: i128) {
+            panic_with_error!(&e, FakeSacError::TrustlineMissing);
+        }
     }
 }
+
+mod weird_return_token {
+    use soroban_sdk::{contract, contractimpl, Address, Env};
+
+    #[contract]
+    pub struct WeirdReturnToken;
+    #[contractimpl]
+    impl WeirdReturnToken {
+        pub fn transfer(_e: Env, _from: Address, _to: Address, _amount: i128) -> u32 {
+            1
+        }
+    }
+}
+
+use {
+    void_token::VoidToken,
+    bool_true_token::BoolTrueToken,
+    bool_false_token::BoolFalseToken,
+    panic_token::PanicToken,
+    allowance_exceeded_token::AllowanceExceededToken,
+    frozen_trustline_token::FrozenTrustlineToken,
+    missing_trustline_token::MissingTrustlineToken,
+    weird_return_token::WeirdReturnToken,
+};
 
 // Minimal host contract so `current_contract_address()` works.
 #[contract]
