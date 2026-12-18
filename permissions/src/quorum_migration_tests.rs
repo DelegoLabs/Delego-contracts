@@ -403,3 +403,57 @@ fn new_quorum_governs_spends_after_migration() {
     assert!(f.spend(&[0, 1, 2], 100), "new quorum must be accepted");
     assert_eq!(f.record().spent, 100);
 }
+
+/// #849: raising the threshold mid-proposal means approvals gathered under
+/// the stale snapshot no longer settle the spend.
+#[test]
+fn raised_threshold_governs_in_flight_spend_proposal() {
+    let f = Fixture::new(2);
+    let id = f
+        .client()
+        .propose_spend(&f.delegate, &f.merchant, &100i128);
+    f.client().approve_spend_proposal(&id, &f.owner(1));
+
+    let mut p = f.proposal(3, &[0, 1, 2, 3, 4]);
+    p.signers = f.signers(&[0, 1]);
+    f.client().migrate_quorum_threshold(&p);
+
+    // Two approvals met the stale 2-of-5 snapshot but not the live 3-of-5.
+    f.client().approve_spend_proposal(&id, &f.owner(2));
+    assert!(!f.client().get_spend_proposal(&id).is_executed);
+    assert_eq!(f.record().spent, 0);
+
+    f.client().approve_spend_proposal(&id, &f.owner(3));
+    assert!(f.client().get_spend_proposal(&id).is_executed);
+    assert_eq!(f.record().spent, 100);
+}
+
+/// #849: an approval from an owner removed by a migration no longer counts.
+#[test]
+fn removed_owner_approval_does_not_count_after_migration() {
+    let f = Fixture::new(2);
+    let id = f
+        .client()
+        .propose_spend(&f.delegate, &f.merchant, &100i128);
+    f.client().approve_spend_proposal(&id, &f.owner(4));
+
+    // Drop owner 4 while keeping a 2-of-4 quorum.
+    let mut p = f.proposal(2, &[0, 1, 2, 3]);
+    p.signers = f.signers(&[0, 1]);
+    f.client().migrate_quorum_threshold(&p);
+
+    // Owner 4's stale approval plus owner 1 would have been 2 — not anymore.
+    f.client().approve_spend_proposal(&id, &f.owner(1));
+    assert!(!f.client().get_spend_proposal(&id).is_executed);
+    assert_eq!(f.record().spent, 0);
+
+    // A removed owner can no longer approve at all.
+    assert_eq!(
+        f.client().try_approve_spend_proposal(&id, &f.owner(4)),
+        Err(Ok(PermissionError::Unauthorized))
+    );
+
+    f.client().approve_spend_proposal(&id, &f.owner(2));
+    assert!(f.client().get_spend_proposal(&id).is_executed);
+    assert_eq!(f.record().spent, 100);
+}
