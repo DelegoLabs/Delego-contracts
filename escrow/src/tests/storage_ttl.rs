@@ -192,3 +192,97 @@ fn detach_approvals_survive_past_bump_threshold() {
         || assert_eq!(client.get_defi_pool_detach_approvals(&pool), approvers),
     );
 }
+
+// --- Read-path TTL extensions for checkpoint and admin-action keys (#838) ---
+
+#[test]
+fn checkpoint_pool_state_read_extends_ttl() {
+    let env = Env::default();
+    let (client, contract_id, _admin) = setup(&env);
+    let pool = Address::generate(&env);
+    let key = crate::checkpoint::CheckpointKey::Pool(pool.clone());
+    env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .set(&key, &crate::YieldPoolState::new(env.ledger().sequence()));
+    });
+
+    assert_read_extends_ttl(
+        &env,
+        &contract_id,
+        || env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key)),
+        || {
+            client.get_yield_pool_state(&pool);
+        },
+    );
+}
+
+#[test]
+fn checkpoint_position_read_extends_ttl() {
+    let env = Env::default();
+    let (client, contract_id, _admin) = setup(&env);
+    let pool = Address::generate(&env);
+    let escrow_id = 41u64;
+    let key = crate::checkpoint::CheckpointKey::Position(pool.clone(), escrow_id);
+    env.as_contract(&contract_id, || {
+        let state = crate::YieldPoolState::new(env.ledger().sequence());
+        env.storage()
+            .persistent()
+            .set(&key, &crate::YieldPosition::new(state.checkpoint));
+    });
+
+    assert_read_extends_ttl(
+        &env,
+        &contract_id,
+        || env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key)),
+        || {
+            client.get_escrow_yield_position(&pool, &escrow_id);
+        },
+    );
+}
+
+#[test]
+fn admin_action_proposal_read_extends_ttl() {
+    let env = Env::default();
+    let (client, contract_id, _admin) = setup(&env);
+    let id = 9u64;
+    let key = crate::admin_actions::AdminActionKey::Proposal(id);
+    let proposal = crate::QueuedAdminAction {
+        pending: crate::PendingAdminAction {
+            action_type: soroban_sdk::symbol_short!("add_token"),
+            payload: soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
+            unlock_ledger: env.ledger().sequence() + 100,
+            is_vetoed: false,
+        },
+        action: crate::AdminAction::AddToken(Address::generate(&env)),
+        unlock_timestamp: env.ledger().timestamp() + 100,
+    };
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&key, &proposal);
+    });
+
+    assert_read_extends_ttl(
+        &env,
+        &contract_id,
+        || env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key)),
+        || assert!(client.get_admin_action(&id).is_some()),
+    );
+}
+
+#[test]
+fn authorized_courier_read_extends_ttl() {
+    let env = Env::default();
+    let (client, contract_id, _admin) = setup(&env);
+    let courier = soroban_sdk::BytesN::from_array(&env, &[7u8; 32]);
+    let key = crate::admin_actions::AdminActionKey::Courier(courier.clone());
+    env.as_contract(&contract_id, || {
+        env.storage().persistent().set(&key, &true);
+    });
+
+    assert_read_extends_ttl(
+        &env,
+        &contract_id,
+        || env.as_contract(&contract_id, || env.storage().persistent().get_ttl(&key)),
+        || assert!(client.is_authorized_courier(&courier)),
+    );
+}

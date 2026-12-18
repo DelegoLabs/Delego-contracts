@@ -306,6 +306,18 @@ pub fn settle(
     Ok(settlement)
 }
 
+/// Detach the LST collateral for `order_id` for emergency recovery, clearing
+/// its records and returning `(lst_token, shares)` so the caller can move the
+/// shares with its own guarded transfer. Returns `None` when no LST
+/// collateral is locked.
+pub fn take_for_recovery(env: &Env, order_id: u64) -> Option<(Address, i128)> {
+    let key = Key::LstCollateral(order_id);
+    let record: LstCollateralRecord = env.storage().persistent().get(&key)?;
+    env.storage().persistent().remove(&key);
+    env.storage().persistent().remove(&Key::LstBuyer(order_id));
+    Some((record.lst_token_address, record.initial_share_balance))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
