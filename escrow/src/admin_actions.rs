@@ -67,7 +67,6 @@ enum AdminActionKey {
     Current(BytesN<32>),
     Courier(BytesN<32>),
     CourierCount,
-    FeeTiers,
 }
 
 fn commitment(env: &Env, action: &AdminAction) -> BytesN<32> {
@@ -116,6 +115,9 @@ fn validate(env: &Env, action: &AdminAction) -> Result<(), EscrowError> {
         AdminAction::FeeTiers(tiers) => {
             if tiers.len() == 0 {
                 return Err(EscrowError::InvalidFeeBps);
+            }
+            if tiers.len() > MAX_FEE_TIERS {
+                return Err(EscrowError::TierLimitExceeded);
             }
             let mut last_threshold: i128 = -1;
             for tier in tiers.iter() {
@@ -465,20 +467,40 @@ impl EscrowContract {
     /// Persist the tiered fee table used for volume-based commission discounts.
     /// Tiers must be strictly ascending by threshold; the first tier is the
     /// baseline applied to merchants below any higher threshold.
+    ///
+    /// Issue #843: the governance table is written to the single canonical
+    /// `DataKey::FeeTiers` (`Vec<FeeTier>`) that `compute_fee_amount` /
+    /// `effective_fee_bps` read, so a timelocked update takes effect on the
+    /// next release.
     pub(super) fn apply_fee_tiers(env: Env, tiers: Vec<FeeTierConfig>) {
-        env.storage()
-            .instance()
-            .set(&AdminActionKey::FeeTiers, &tiers);
+        let mut canonical: Vec<FeeTier> = Vec::new(&env);
+        for tier in tiers.iter() {
+            canonical.push_back(FeeTier {
+                min_volume: tier.volume_threshold_stroops,
+                fee_bps: tier.fee_basis_points,
+            });
+        }
+        env.storage().instance().set(&DataKey::FeeTiers, &canonical);
         env.events()
             .publish((symbol_short!("admin"), symbol_short!("fee_tier")), tiers);
     }
 
-    /// Current tiered fee table, if configured.
+    /// Current tiered fee table, if configured, read from the canonical
+    /// `DataKey::FeeTiers` store.
     pub fn current_fee_tiers(env: Env) -> Vec<FeeTierConfig> {
-        env.storage()
+        let tiers: Vec<FeeTier> = env
+            .storage()
             .instance()
-            .get(&AdminActionKey::FeeTiers)
-            .unwrap_or(Vec::new(&env))
+            .get(&DataKey::FeeTiers)
+            .unwrap_or(Vec::new(&env));
+        let mut out: Vec<FeeTierConfig> = Vec::new(&env);
+        for tier in tiers.iter() {
+            out.push_back(FeeTierConfig {
+                volume_threshold_stroops: tier.min_volume,
+                fee_basis_points: tier.fee_bps,
+            });
+        }
+        out
     }
 
     /// Resolve the applicable fee basis points for a merchant given their
@@ -486,11 +508,7 @@ impl EscrowContract {
     /// no tier table is configured. Uses checked arithmetic throughout and
     /// never divides, so zero-volume merchants are handled safely.
     pub fn resolve_fee_bps(env: Env, lifetime_settled_stroops: i128) -> u32 {
-        let tiers: Vec<FeeTierConfig> = env
-            .storage()
-            .instance()
-            .get(&AdminActionKey::FeeTiers)
-            .unwrap_or(Vec::new(&env));
+        let tiers = Self::current_fee_tiers(env.clone());
         if tiers.len() == 0 {
             return match Self::get_fee_config(env) {
                 Ok(config) => config.fee_bps,

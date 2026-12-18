@@ -1,6 +1,6 @@
 use crate::*;
 use soroban_sdk::{
-    testutils::{Address as _, Events, Ledger},
+    testutils::{storage::Persistent as _, Address as _, Events, Ledger},
     Address, Env, Vec,
 };
 
