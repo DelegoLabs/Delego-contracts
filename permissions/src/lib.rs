@@ -95,6 +95,24 @@ pub fn relayed_spend_signing_payload(
     payload
 }
 
+/// Builds the exact byte string a delegate's relayer key signs for a
+/// multi-channel spend: the versioned domain separator followed by the
+/// XDR-encoded [`ChannelRelayedSpendMessage`] (#848). Like
+/// [`relayed_spend_signing_payload`], this binds channel signatures to a
+/// single deployment and contract version so they cannot be replayed across
+/// deployments or after an upgrade.
+///
+/// Must be evaluated in the permissions contract's context.
+pub fn channel_spend_signing_payload(
+    env: &Env,
+    message: &ChannelRelayedSpendMessage,
+) -> soroban_sdk::Bytes {
+    let mut payload = soroban_sdk::Bytes::new(env);
+    payload.append(&compute_versioned_domain_separator(env).into());
+    payload.append(&message.clone().to_xdr(env));
+    payload
+}
+
 /// Checks that a session key is still within its absolute timestamp window.
 ///
 /// Called on every delegate execution path before any spend is permitted
@@ -3109,6 +3127,18 @@ impl PermissionsContract {
                 .get(&parent_key)
                 .ok_or(PermissionError::ParentNotFound)?;
 
+            // #846: every ancestor must itself be live. Pausing, revoking or
+            // expiring a parent immediately blocks spends by its descendants.
+            match parent_record.status {
+                PermissionStatus::Active => {}
+                PermissionStatus::Paused => return Err(PermissionError::PermissionPaused),
+                PermissionStatus::Expired => return Err(PermissionError::Expired),
+                PermissionStatus::Revoked => return Err(PermissionError::Unauthorized),
+            }
+            if env.ledger().sequence() >= Self::effective_expiry(env, &parent_record) {
+                return Err(PermissionError::Expired);
+            }
+
             let parent_remaining = recurring_quota::remaining(env, &parent_record);
             if amount > parent_remaining {
                 return Err(PermissionError::ExceedsParentLimit);
@@ -3849,6 +3879,22 @@ impl PermissionsContract {
     /// rechecks the current allowance before mutating storage.
     ///
     /// Rechecks and persists the spend atomically against the latest stored record.
+    /// Resets a legacy (`Epoch`-based) record's `spent` counter when its
+    /// epoch window has elapsed (issue #11, extended to ancestors in #846).
+    fn reset_legacy_epoch(env: &Env, record: &mut PermissionRecord) {
+        let current_ledger = env.ledger().sequence();
+        let ledgers_since_reset = current_ledger.saturating_sub(record.last_reset_ledger);
+        let window = match record.epoch {
+            Epoch::Daily => 17_280,
+            Epoch::Weekly => 120_960,
+            Epoch::Monthly => 518_400,
+        };
+        if ledgers_since_reset >= window {
+            record.spent = 0;
+            record.last_reset_ledger = current_ledger;
+        }
+    }
+
     fn apply_spend(
         env: &Env,
         owner: &Address,
@@ -3860,28 +3906,7 @@ impl PermissionsContract {
 
         if !recurring_quota::consume(env, &mut record, amount)? {
             // Reset spent when crossing an epoch boundary (issue #11).
-            let current_ledger = env.ledger().sequence();
-            let ledgers_since_reset = current_ledger.saturating_sub(record.last_reset_ledger);
-            match record.epoch {
-                Epoch::Daily => {
-                    if ledgers_since_reset >= 17_280 {
-                        record.spent = 0;
-                        record.last_reset_ledger = current_ledger;
-                    }
-                }
-                Epoch::Weekly => {
-                    if ledgers_since_reset >= 120_960 {
-                        record.spent = 0;
-                        record.last_reset_ledger = current_ledger;
-                    }
-                }
-                Epoch::Monthly => {
-                    if ledgers_since_reset >= 518_400 {
-                        record.spent = 0;
-                        record.last_reset_ledger = current_ledger;
-                    }
-                }
-            }
+            Self::reset_legacy_epoch(env, &mut record);
 
             if amount <= 0 {
                 return Err(PermissionError::InvalidParam);
@@ -3932,6 +3957,9 @@ impl PermissionsContract {
                 env.storage().persistent().get(&parent_key).unwrap();
 
             if !recurring_quota::consume(env, &mut parent_record, amount)? {
+                // #846: ancestors use the same legacy epoch reset as the leaf
+                // so a parent's window rolls over consistently.
+                Self::reset_legacy_epoch(env, &mut parent_record);
                 let parent_spent = parent_record
                     .spent
                     .checked_add(amount)
@@ -4650,7 +4678,9 @@ impl PermissionsContract {
             expiration_ledger,
             epoch,
         };
-        let message_bytes = message.to_xdr(&env);
+        // #848: verify over the versioned, domain-separated payload, never
+        // the bare message XDR.
+        let message_bytes = channel_spend_signing_payload(&env, &message);
         env.crypto()
             .ed25519_verify(&public_key, &message_bytes, &channel_sig.signature);
 
@@ -5113,14 +5143,28 @@ impl PermissionsContract {
             proposal.amount,
         )?;
 
-        proposal.approvals.push_back(owner.clone());
+        // #849: a quorum migration may have removed approving owners or
+        // raised the threshold since this proposal was queued. Only approvals
+        // from owners still in the live `grant.owners` count, and they are
+        // measured against the live `grant.threshold`, not the snapshot.
+        let mut live_approvals: Vec<Address> = Vec::new(&env);
+        for approver in proposal.approvals.iter() {
+            if grant.owners.contains(&approver) {
+                live_approvals.push_back(approver);
+            }
+        }
+        live_approvals.push_back(owner.clone());
+        proposal.approvals = live_approvals;
+        proposal.threshold = grant.threshold;
         let approval_count = proposal.approvals.len();
-        let reached_quorum = approval_count >= proposal.threshold;
+        let reached_quorum = approval_count >= grant.threshold;
 
         if reached_quorum {
             Self::settle_spend_proposal(&env, &grant_key, &mut proposal)?;
         }
         env.storage().persistent().set(&proposal_key, &proposal);
+        extend_persistent_ttl_if_needed(&env, &proposal_key);
+        extend_persistent_ttl_if_needed(&env, &grant_key);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("sappr"), proposal_id),
@@ -5972,6 +6016,7 @@ impl PermissionsContract {
         Self::bump_execution_epoch(&env, &owner, &delegate)?;
         record.status = PermissionStatus::Paused;
         env.storage().persistent().set(&perm_key, &record);
+        extend_persistent_ttl_if_needed(&env, &perm_key);
 
         let reason_code = symbol_short!("none");
         env.storage().persistent().set(
@@ -6013,13 +6058,22 @@ impl PermissionsContract {
             None => return Err(PermissionError::PermissionNotFound),
         };
 
-        if record.status == PermissionStatus::Active {
-            return Err(PermissionError::AlreadyActive);
+        // #847: only a Paused, unexpired permission may be resumed. Revoked
+        // and Expired records are terminal and must never be resurrected.
+        match record.status {
+            PermissionStatus::Paused => {}
+            PermissionStatus::Active => return Err(PermissionError::AlreadyActive),
+            PermissionStatus::Revoked => return Err(PermissionError::Unauthorized),
+            PermissionStatus::Expired => return Err(PermissionError::Expired),
+        }
+        if env.ledger().sequence() >= Self::effective_expiry(&env, &record) {
+            return Err(PermissionError::Expired);
         }
 
         Self::bump_execution_epoch(&env, &owner, &delegate)?;
         record.status = PermissionStatus::Active;
         env.storage().persistent().set(&perm_key, &record);
+        extend_persistent_ttl_if_needed(&env, &perm_key);
         env.storage()
             .persistent()
             .remove(&DataKey::PauseMetadata(owner.clone(), delegate.clone()));
