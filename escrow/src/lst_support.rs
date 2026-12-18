@@ -26,7 +26,7 @@ pub const LST_RATE_SCALE: i128 = 10_000_000;
 
 /// Share-based record of LST collateral locked for one order.
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LstCollateralRecord {
     /// Escrow / order identifier the collateral belongs to.
     pub order_id: u64,
