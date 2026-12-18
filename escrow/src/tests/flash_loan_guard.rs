@@ -183,3 +183,34 @@ fn staked_escrow_still_blocks_same_ledger_withdrawal() {
     let result = f.client.partial_release(&id, &f.buyer, &500i128);
     assert_eq!(result.released, 500i128);
 }
+
+/// Issue #831: an escrow configured for a Blend pool that is detached before
+/// funding never opens a pool position (`blend_yield::fund` returns
+/// `Ok(false)`), so `fund` must not stamp `StakeDepositLedger` and
+/// same-ledger release/refund must not be blocked.
+#[test]
+fn detached_pool_escrow_allows_same_ledger_release_and_refund() {
+    let f = defi_fixture::setup();
+    let id = defi_fixture::create_with_blend(&f);
+
+    // Detach the pool (multisig threshold of two admins) before funding.
+    assert!(!f.client.emergency_detach_defi_pool(&f.admin, &f.pool));
+    assert!(f.client.emergency_detach_defi_pool(&f.co_admin, &f.pool));
+
+    f.client.fund(&id, &f.buyer);
+
+    // Nothing was supplied: the deposit stayed in escrow custody.
+    assert_eq!(f.pool_shares(), 0);
+    assert_eq!(f.balance(&f.contract), 1_000);
+    assert!(
+        f.env
+            .as_contract(&f.contract, || flash_loan_guard::deposit_ledger(
+                &f.env, id
+            ))
+            .is_none()
+    );
+
+    let result = f.client.partial_release(&id, &f.buyer, &400i128);
+    assert_eq!(result.released, 400i128);
+    assert!(f.client.refund(&id, &f.seller));
+}

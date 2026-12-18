@@ -23,7 +23,7 @@ impl Harness {
     pub fn fund(env: Env, id: u64, buyer: Address, asset: Address, amount: i128) {
         buyer.require_auth();
         token::Client::new(&env, &asset).transfer(&buyer, &env.current_contract_address(), &amount);
-        blend_yield::fund(&env, id, &asset, amount);
+        let _ = blend_yield::fund(&env, id, &asset, amount);
     }
     pub fn settle(env: Env, id: u64, seller: Address, asset: Address, principal: i128) {
         blend_yield::redeem(&env, id);
