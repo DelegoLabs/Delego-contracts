@@ -21,6 +21,10 @@ struct Setup {
 }
 
 fn setup() -> Setup {
+    setup_with_fee(0)
+}
+
+fn setup_with_fee(fee_bps: u32) -> Setup {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -37,7 +41,7 @@ fn setup() -> Setup {
 
     let config = EscrowConfig {
         admin: admin.clone(),
-        fee_bps: 0,
+        fee_bps,
         treasury: admin.clone(),
         min_amount: 1,
         max_amount: 100_000,
@@ -231,4 +235,81 @@ fn duplicate_registration_and_invalid_transitions_are_rejected() {
         s.client
             .try_resolve_sub_order(&s.admin, &s.escrow_id, &1, &EscrowStatus::Released);
     assert_eq!(resolve_undisputed, Err(Ok(EscrowError::NotDisputed)));
+}
+
+#[test]
+fn registration_below_parent_amount_is_rejected() {
+    // Issue #833: under-allocating would strand the uncovered principal.
+    let s = setup();
+    let mut too_little = Vec::new(&s.env);
+    too_little.push_back(SubOrder {
+        sub_order_id: 1,
+        merchant: s.merchant_a.clone(),
+        amount: 400,
+        status: EscrowStatus::Funded,
+    });
+    let result = s
+        .client
+        .try_register_sub_order(&s.buyer, &s.escrow_id, &too_little);
+    assert_eq!(result, Err(Ok(EscrowError::InvalidAmount)));
+}
+
+#[test]
+fn mixed_release_and_refund_settles_with_partial_refund() {
+    let s = setup();
+    s.client
+        .register_sub_order(&s.buyer, &s.escrow_id, &orders(&s));
+
+    s.client.release_sub_order(&s.buyer, &s.escrow_id, &1);
+    s.client.dispute_sub_order(&s.buyer, &s.escrow_id, &2);
+    s.client
+        .resolve_sub_order(&s.admin, &s.escrow_id, &2, &EscrowStatus::Refunded);
+
+    let parent = s.client.get_escrow(&s.escrow_id);
+    assert_eq!(parent.status, EscrowStatus::SettledWithPartialRefund);
+    assert_eq!(parent.released_amount, 400);
+    assert_eq!(parent.refunded_amount, 600);
+    assert_eq!(parent.released_amount + parent.refunded_amount, parent.amount);
+}
+
+#[test]
+fn resolving_dispute_unblocks_funded_sibling() {
+    let s = setup();
+    s.client
+        .register_sub_order(&s.buyer, &s.escrow_id, &orders(&s));
+
+    s.client.dispute_sub_order(&s.buyer, &s.escrow_id, &1);
+    assert_eq!(s.client.get_escrow(&s.escrow_id).status, EscrowStatus::Disputed);
+
+    s.client
+        .resolve_sub_order(&s.admin, &s.escrow_id, &1, &EscrowStatus::Refunded);
+    // Sibling #2 is still Funded and nothing else is disputed.
+    assert_eq!(s.client.get_escrow(&s.escrow_id).status, EscrowStatus::Funded);
+
+    s.client.release_sub_order(&s.buyer, &s.escrow_id, &2);
+    let parent = s.client.get_escrow(&s.escrow_id);
+    assert_eq!(parent.status, EscrowStatus::SettledWithPartialRefund);
+    assert_eq!(parent.released_amount + parent.refunded_amount, parent.amount);
+}
+
+#[test]
+fn sub_order_release_charges_platform_fee() {
+    // 1% platform fee: merchant nets 99% and the treasury (admin) the rest.
+    let s = setup_with_fee(100);
+    s.client
+        .register_sub_order(&s.buyer, &s.escrow_id, &orders(&s));
+
+    s.client.release_sub_order(&s.buyer, &s.escrow_id, &1);
+    s.client.dispute_sub_order(&s.buyer, &s.escrow_id, &2);
+    s.client
+        .resolve_sub_order(&s.admin, &s.escrow_id, &2, &EscrowStatus::Released);
+
+    let token = token::Client::new(&s.env, &s.token);
+    assert_eq!(token.balance(&s.merchant_a), 396);
+    assert_eq!(token.balance(&s.merchant_b), 594);
+    assert_eq!(token.balance(&s.admin), 10);
+
+    let parent = s.client.get_escrow(&s.escrow_id);
+    assert_eq!(parent.status, EscrowStatus::Released);
+    assert_eq!(parent.released_amount, 1_000);
 }
