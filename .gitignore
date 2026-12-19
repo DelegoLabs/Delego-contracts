@@ -47,3 +47,6 @@ docker-data/
 # Misc
 *.tsbuildinfo
 .turbo/
+
+# Session change summaries
+changes.md
