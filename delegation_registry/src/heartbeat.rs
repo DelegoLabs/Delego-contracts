@@ -124,8 +124,12 @@ impl DelegationRegistry {
     ///
     /// The keeper must authorize the call so nobody can keep a dead keeper
     /// artificially alive.
-    pub fn submit_heartbeat(env: Env, keeper: Address) -> KeeperHeartbeat {
+    pub fn submit_heartbeat(env: Env, keeper: Address) -> Result<KeeperHeartbeat, DelegationError> {
         keeper.require_auth();
+
+        if is_zero_address(&env, &keeper) {
+            return Err(DelegationError::InvalidParam);
+        }
 
         let heartbeat = KeeperHeartbeat {
             keeper: keeper.clone(),
@@ -139,7 +143,7 @@ impl DelegationRegistry {
             heartbeat.clone(),
         );
 
-        heartbeat
+        Ok(heartbeat)
     }
 
     /// Returns `true` when `keeper` has submitted a heartbeat within the last
@@ -230,12 +234,27 @@ impl DelegationRegistry {
     ///
     /// # Errors
     ///
+    /// * [`DelegationError::NotFound`] - the delegation does not exist.
+    /// * [`DelegationError::NotActive`] - the delegation is not `Active`.
+    /// * [`DelegationError::Expired`] - the delegation's `expires_at_ledger`
+    ///   has been reached.
     /// * [`DelegationError::KeepersNotConfigured`] - no keepers are assigned.
     /// * [`DelegationError::NoLiveKeeper`] - both keepers are dead.
     pub fn resolve_execution_keeper(
         env: Env,
         delegation_id: u64,
     ) -> Result<Address, DelegationError> {
+        let record = Self::load_delegation_by_id(&env, delegation_id)
+            .ok_or(DelegationError::NotFound)?;
+
+        // Reject inactive delegations: Paused, Revoked, or ledger-expired.
+        if record.status != DelegationStatus::Active {
+            return Err(DelegationError::NotActive);
+        }
+        if env.ledger().sequence() >= record.expires_at_ledger {
+            return Err(DelegationError::Expired);
+        }
+
         let keepers: DelegationKeepers = load_delegation_keepers(&env, delegation_id)
             .ok_or(DelegationError::KeepersNotConfigured)?;
         let now = env.ledger().timestamp();
@@ -276,5 +295,41 @@ impl DelegationRegistry {
         );
 
         Ok(keepers.secondary)
+    }
+
+    /// Clears the keeper assignment for a delegation, allowing the owner to
+    /// remove keepers when they're no longer needed.
+    ///
+    /// Returns `false` when no keeper assignment existed.
+    ///
+    /// # Errors
+    ///
+    /// * [`DelegationError::NotFound`] - the delegation does not exist.
+    /// * [`DelegationError::NotAuthorized`] - the caller is not the delegation owner.
+    pub fn remove_delegation_keepers(
+        env: Env,
+        delegation_id: u64,
+    ) -> Result<bool, DelegationError> {
+        let record = Self::load_delegation_by_id(&env, delegation_id)
+            .ok_or(DelegationError::NotFound)?;
+        record.owner.require_auth();
+
+        let key = DataKey::DelegationKeepers(delegation_id);
+        if !env.storage().persistent().has(&key) {
+            return Ok(false);
+        }
+
+        env.storage().persistent().remove(&key);
+
+        env.events().publish(
+            (
+                EVENT_TOPIC_CONTRACT,
+                symbol_short!("kpr_clr"),
+                delegation_id,
+            ),
+            (),
+        );
+
+        Ok(true)
     }
 }
