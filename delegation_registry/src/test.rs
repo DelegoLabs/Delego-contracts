@@ -4301,3 +4301,110 @@ fn test_keeper_reads_extend_persistent_ttl() {
     assert_eq!(client.resolve_execution_keeper(&id), primary);
     assert!(persistent_ttl(&env, &client.address, &keepers_key) > PERSISTENT_BUMP_THRESHOLD);
 }
+
+/// Rollback must never regress the delegation nonce: snapshots taken before a
+/// `revoke_delegation_key` carry the older, lower nonce, and restoring one
+/// would re-enable keys that were explicitly invalidated.
+#[test]
+fn test_rollback_preserves_nonce_after_key_revocation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Nonce_Rollback");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+    assert_eq!(client.get_delegation_nonce(&id), 0);
+
+    // Revoking the key bumps the nonce to 1 and stores a v2 snapshot.
+    assert_eq!(client.revoke_delegation_key(&id), 1);
+    assert_eq!(client.get_delegation_version(&id), 2);
+
+    // Rolling back to the v1 snapshot (nonce 0) must not regress the nonce.
+    client.rollback_delegation(&id, &1u32);
+    let record = client.get_delegation(&id);
+    assert_eq!(record.nonce, 1);
+    assert_eq!(client.get_delegation_nonce(&id), 1);
+
+    // The pre-revocation nonce stays unauthorized; only the current one works.
+    assert!(!client.is_authorized_with_nonce(&id, &agent_id, &0u64));
+    assert!(client.is_authorized_with_nonce(&id, &agent_id, &1u64));
+
+    // A DelegationRolledBack event must have been emitted.
+    let events = env.events().all();
+    let found = events.iter().any(|(_, topics, _)| {
+        let t: soroban_sdk::Vec<soroban_sdk::Val> = topics;
+        t.len() >= 2
+            && Symbol::try_from_val(&env, &t.get(0).unwrap()).ok() == Some(symbol_short!("deleg"))
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).ok() == Some(symbol_short!("rollback"))
+    });
+    assert!(found, "DelegationRolledBack event not emitted");
+}
+
+/// Spend recording is restricted to the permissions contract: `agent_id` is
+/// public on the delegation record, so without caller auth any third party
+/// could exhaust the sliding-window rate limit or per-merchant spend cap.
+#[test]
+fn test_spend_entrypoints_require_permissions_contract_auth() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+    env.ledger().set_sequence_number(1_000);
+
+    let label = Symbol::new(&env, "Spend_Auth");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100_000);
+    client.set_spend_rate_limit(&id, &14_400u32, &500i128);
+
+    let merchant = Address::generate(&env);
+    let mut allowed = Vec::new(&env);
+    allowed.push_back(merchant.clone());
+    client.set_merchant_filter(
+        &id,
+        &DelegationMerchantFilter {
+            allowed_merchants: allowed,
+            is_strict_whitelist: true,
+            max_per_merchant_stroops: 500,
+        },
+    );
+
+    // Drop all recorded authorizations: neither entrypoint may proceed.
+    env.set_auths(&[]);
+    assert!(client
+        .try_check_and_record_spend(&id, &agent_id, &100i128)
+        .is_err());
+    assert!(client
+        .try_authorize_merchant_checkout(&id, &agent_id, &merchant, &100)
+        .is_err());
+
+    // No spend was recorded against either cap.
+    assert_eq!(
+        client.get_spend_rate_limit(&id).unwrap().current_window_spend,
+        0
+    );
+    assert_eq!(client.get_merchant_spent(&id, &merchant), 0);
+}
+
+/// With `max_window_spend_stroops == i128::MAX`, saturating arithmetic would
+/// pin the accumulator at i128::MAX and let every subsequent spend pass the
+/// cap check. `checked_add` must reject the overflow instead.
+#[test]
+fn test_spend_rate_limit_i128_max_cap_cannot_be_bypassed() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+    env.ledger().set_sequence_number(1_000);
+
+    let label = Symbol::new(&env, "Max_Cap");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1_000_000);
+
+    client.set_spend_rate_limit(&id, &u32::MAX, &i128::MAX);
+
+    // First spend fills the accumulator exactly to i128::MAX — allowed.
+    let limit = client.check_and_record_spend(&id, &agent_id, &i128::MAX);
+    assert_eq!(limit.current_window_spend, i128::MAX);
+
+    // Any further spend overflows i128 and must be rejected rather than
+    // saturating back to i128::MAX and bypassing the cap.
+    let result = client.try_check_and_record_spend(&id, &agent_id, &1i128);
+    assert_eq!(result, Err(Ok(DelegationError::SpendRateLimitExceeded)));
+    assert_eq!(
+        client.get_spend_rate_limit(&id).unwrap().current_window_spend,
+        i128::MAX
+    );
+}
