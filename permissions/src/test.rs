@@ -3717,6 +3717,132 @@ mod test {
     }
 
     #[test]
+    fn test_sweep_inactive_cascades_to_children_and_cleans_index() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let root_owner = Address::generate(&env);
+        let parent_delegate = Address::generate(&env);
+        let child_delegate = Address::generate(&env);
+        let caller = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+        client.set_admin(&admin);
+        client.set_inactivity_threshold(&admin, &1000);
+
+        let merchants = Vec::<Address>::new(&env);
+        env.ledger().set_timestamp(100);
+        client.grant(
+            &root_owner,
+            &parent_delegate,
+            &10_000,
+            &1000,
+            &merchants,
+            &10000,
+        );
+        client.grant_child(
+            &root_owner,
+            &parent_delegate,
+            &child_delegate,
+            &5000,
+            &500,
+            &merchants,
+            &10000,
+        );
+
+        env.ledger().set_timestamp(2000);
+        assert!(client.sweep_inactive(&root_owner, &parent_delegate, &caller));
+
+        let parent = client.get_permission(&root_owner, &parent_delegate);
+        assert_eq!(parent.status, PermissionStatus::Revoked);
+
+        // The child grant must be cascade-revoked, not left active.
+        let child = client.get_permission(&parent_delegate, &child_delegate);
+        assert_eq!(child.status, PermissionStatus::Revoked);
+
+        // The swept delegate is removed from the owner's UserPermissions index.
+        assert_eq!(client.get_permissions_by_owner(&root_owner).len(), 0);
+    }
+
+    #[test]
+    fn test_sweep_inactive_batch_cascades_to_children() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let root_owner = Address::generate(&env);
+        let parent_delegate = Address::generate(&env);
+        let child_delegate = Address::generate(&env);
+        let caller = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+        client.set_admin(&admin);
+        client.set_inactivity_threshold(&admin, &1000);
+
+        let merchants = Vec::<Address>::new(&env);
+        env.ledger().set_timestamp(100);
+        client.grant(
+            &root_owner,
+            &parent_delegate,
+            &10_000,
+            &1000,
+            &merchants,
+            &10000,
+        );
+        client.grant_child(
+            &root_owner,
+            &parent_delegate,
+            &child_delegate,
+            &5000,
+            &500,
+            &merchants,
+            &10000,
+        );
+
+        env.ledger().set_timestamp(2000);
+        let mut pairs = Vec::<(Address, Address)>::new(&env);
+        pairs.push_back((root_owner.clone(), parent_delegate.clone()));
+        assert_eq!(client.sweep_inactive_batch(&pairs, &caller), 1);
+
+        let parent = client.get_permission(&root_owner, &parent_delegate);
+        assert_eq!(parent.status, PermissionStatus::Revoked);
+        let child = client.get_permission(&parent_delegate, &child_delegate);
+        assert_eq!(child.status, PermissionStatus::Revoked);
+        assert_eq!(client.get_permissions_by_owner(&root_owner).len(), 0);
+    }
+
+    #[test]
+    fn test_sweep_inactive_max_threshold_does_not_panic() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let caller = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+        client.set_admin(&admin);
+        client.set_inactivity_threshold(&admin, &u64::MAX);
+
+        let merchants = Vec::<Address>::new(&env);
+        env.ledger().set_timestamp(100);
+        client.grant(&owner, &delegate, &1000, &100, &merchants, &10000);
+        env.ledger().set_timestamp(u64::MAX - 1);
+
+        // created_at + u64::MAX saturates; the permission is never eligible.
+        assert!(!client.sweep_inactive(&owner, &delegate, &caller));
+
+        let mut pairs = Vec::<(Address, Address)>::new(&env);
+        pairs.push_back((owner.clone(), delegate.clone()));
+        assert_eq!(client.sweep_inactive_batch(&pairs, &caller), 0);
+
+        let perm = client.get_permission(&owner, &delegate);
+        assert_eq!(perm.status, PermissionStatus::Active);
+    }
+
+    #[test]
     fn test_decrease_allowance_negative_amount_rejected() {
         let env = Env::default();
         env.mock_all_auths();
@@ -5748,6 +5874,106 @@ mod expiry_and_allowance_sweep_tests {
             client.try_grant_child(&d2, &d3, &d4, &1250, &125, &merchants, &10000,),
             Err(Ok(PermissionError::MaxHierarchyDepthExceeded))
         );
+    }
+
+    #[test]
+    fn test_grant_child_duplicate_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let root_owner = Address::generate(&env);
+        let parent_delegate = Address::generate(&env);
+        let child_delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        client.grant(
+            &root_owner,
+            &parent_delegate,
+            &10_000,
+            &1000,
+            &merchants,
+            &10000,
+        );
+        client.grant_child(
+            &root_owner,
+            &parent_delegate,
+            &child_delegate,
+            &5000,
+            &500,
+            &merchants,
+            &10000,
+        );
+
+        // A second grant_child for the same (parent_delegate, child_delegate)
+        // pair must be rejected instead of silently overwriting the record.
+        assert_eq!(
+            client.try_grant_child(
+                &root_owner,
+                &parent_delegate,
+                &child_delegate,
+                &4000,
+                &400,
+                &merchants,
+                &10000,
+            ),
+            Err(Ok(PermissionError::AlreadyGranted))
+        );
+
+        // The original child grant is untouched: still Active with the first
+        // grant's limits.
+        let perms = client.get_permissions_by_owner(&parent_delegate);
+        assert_eq!(perms.len(), 1);
+        assert_eq!(perms.get(0).unwrap().limit_total, 5000);
+        assert_eq!(perms.get(0).unwrap().limit_per_tx, 500);
+    }
+
+    #[test]
+    fn test_get_permissions_by_owner_includes_child_grants() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let root_owner = Address::generate(&env);
+        let parent_delegate = Address::generate(&env);
+        let child_delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        client.grant(
+            &root_owner,
+            &parent_delegate,
+            &10_000,
+            &1000,
+            &merchants,
+            &10000,
+        );
+        client.grant_child(
+            &root_owner,
+            &parent_delegate,
+            &child_delegate,
+            &5000,
+            &500,
+            &merchants,
+            &10000,
+        );
+
+        // The child grant is indexed under UserPermissions(parent_delegate),
+        // so get_permissions_by_owner surfaces it alongside any direct grants.
+        let perms = client.get_permissions_by_owner(&parent_delegate);
+        assert_eq!(perms.len(), 1);
+        let record = perms.get(0).unwrap();
+        assert_eq!(record.owner, parent_delegate);
+        assert_eq!(record.delegate, child_delegate);
+        assert_eq!(record.limit_total, 5000);
+        assert_eq!(record.parent_owner, Some(root_owner.clone()));
+        assert_eq!(record.parent_delegate, Some(parent_delegate.clone()));
+
+        // And the child is also reachable through the delegate-side index.
+        let by_delegate = client.get_permissions_by_delegate(&child_delegate);
+        assert_eq!(by_delegate.len(), 1);
+        assert_eq!(by_delegate.get(0).unwrap().delegate, child_delegate);
     }
 
     #[test]

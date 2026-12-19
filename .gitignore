@@ -47,3 +47,6 @@ docker-data/
 # Misc
 *.tsbuildinfo
 .turbo/
+
+# Local change notes
+CHANGES-*.md
