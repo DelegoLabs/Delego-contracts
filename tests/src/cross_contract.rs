@@ -54,6 +54,7 @@ struct TestEnv {
     buyer: Address,
     seller: Address,
     agent: Address,
+    treasury: Address,
     token_contract_id: Address,
     escrow_contract_id: Address,
     permissions_contract_id: Address,
@@ -61,6 +62,15 @@ struct TestEnv {
 
 impl TestEnv {
     fn setup() -> Self {
+        Self::setup_with_fee(0)
+    }
+
+    /// Fee-parameterized fixture (issue #895). The zero-fee variant keeps the
+    /// deterministic assertions of every other test in this suite unchanged;
+    /// the randomized conservation suite deploys with a non-zero `fee_bps` so
+    /// generated sequences exercise the release-fee path (treasury accrual,
+    /// minimum-fee floor) instead of only fee-free settlements.
+    fn setup_with_fee(fee_bps: u32) -> Self {
         let env = Env::default();
         env.ledger()
             .with_mut(|l| l.min_persistent_entry_ttl = 518_400);
@@ -78,13 +88,10 @@ impl TestEnv {
             soroban_sdk::token::StellarAssetClient::new(&env, &token_contract_id);
         token_admin_client.mint(&buyer, &10000);
 
-        let fee_bps = 0u32; // 0% for tests
-        let min_amount = 100i128;
-        let max_amount = 10000i128;
         let config = EscrowConfig {
             admin: admin.clone(),
-            fee_bps,
-            treasury,
+            fee_bps, // parameterized; 0 keeps legacy assertions intact
+            treasury: treasury.clone(),
             min_amount,
             max_amount,
             min_fee_floor_stroops: 0,
@@ -104,12 +111,21 @@ impl TestEnv {
         });
         escrow_client.execute_admin_action(&admin, &id);
 
+        // Grant the admin the Arbitrator role (as a 1-of-1 quorum) so the
+        // randomized suite can exercise `resolve_dispute_split` on disputed
+        // escrows. Role-less callers are rejected with `Unauthorized`, which
+        // would silently prune that whole action branch from the fuzz run.
+        let mut arbiters = Vec::<Address>::new(&env);
+        arbiters.push_back(admin.clone());
+        escrow_client.set_quorum_config(&admin, &arbiters, &1u32);
+
         TestEnv {
             env,
             _admin: admin,
             buyer,
             seller,
             agent,
+            treasury,
             token_contract_id,
             escrow_contract_id,
             permissions_contract_id,
@@ -881,70 +897,210 @@ fn test_error_code_ranges_are_pairwise_disjoint() {
     }
 }
 
-/// Randomized cross-contract escrow lifecycle test (#524). One generated
-/// sequence contains 10,000 calls; invalid actions are deliberately included
-/// and must leave the accounting invariant unchanged.
+/// Escrow principal used for every fuzz-created escrow. Kept well below
+/// [`delego_escrow::DUAL_CONTROL_THRESHOLD`] so generated releases never hit
+/// the dual-control gate, and above the fixture's `min_amount`.
+const FUZZ_ESCROW_AMOUNT: i128 = 100;
+
+/// Partial-release slice exercised by the randomized suite (issue #895).
+const FUZZ_PARTIAL_RELEASE_AMOUNT: i128 = 60;
+
+/// Partial-refund slice exercised by the randomized suite (issue #895).
+const FUZZ_PARTIAL_REFUND_AMOUNT: i128 = 40;
+
+/// Non-zero platform fee (5%) deployed for the randomized suite. The escrow
+/// constructor rejects anything above 1_000 bps, so this stays deployable.
+const FUZZ_FEE_BPS: u32 = 500;
+
+/// Minimum fee floor the escrow constructor bakes into [`delego_escrow`]'s
+/// `FeeConfig` when the deploy config passes zero, mirroring
+/// `DEFAULT_MIN_FEE_STROOPS`.
+const FUZZ_MIN_FEE_FLOOR_STROOPS: i128 = 1;
+
+/// Fee ceiling: zero disables the cap, matching the fuzz fixture's config.
+const FUZZ_MAX_FEE_CEILING_STROOPS: i128 = 0;
+
+/// Mirrors the escrow contract's single-treasury fee derivation
+/// (`bps_fee` pro-rata split, then the minimum-fee floor clamp, then the
+/// optional ceiling clamp) for one released slice.
+///
+/// The fuzz fixture configures no volume fee tiers, referral attributions,
+/// or multi-treasury distribution, so the effective basis points are always
+/// the constructor's `fee_bps` and the whole fee lands in the single
+/// configured treasury — which is exactly what this helper predicts.
+fn expected_release_fee(amount: i128) -> i128 {
+    let bps = i128::from(FUZZ_FEE_BPS);
+    let pro_rata = (amount / 10_000) * bps + ((amount % 10_000) * bps) / 10_000;
+    let floored = if FUZZ_FEE_BPS > 0 && amount > 0 && pro_rata < FUZZ_MIN_FEE_FLOOR_STROOPS {
+        FUZZ_MIN_FEE_FLOOR_STROOPS.min(amount)
+    } else {
+        pro_rata
+    };
+    if FUZZ_MAX_FEE_CEILING_STROOPS > 0 && floored > FUZZ_MAX_FEE_CEILING_STROOPS {
+        FUZZ_MAX_FEE_CEILING_STROOPS
+    } else {
+        floored
+    }
+}
+
+/// Randomized cross-contract escrow lifecycle test (#524, extended by #895).
+/// One generated sequence contains 10,000 calls; invalid actions are
+/// deliberately included and must leave the accounting invariants unchanged.
+///
+/// Invariants asserted after every generated action:
+/// 1. Escrow-held tokens equal the remaining principal of the current escrow,
+///    counted only while its status still holds funds (`Funded`, `Disputed`,
+///    and the other fund-holding intermediate states). A `Created` escrow is
+///    an unfunded intent and contributes zero — the bug this suite pinched.
+/// 2. Treasury tokens equal the sum of release fees accrued so far, predicted
+///    by [`expected_release_fee`]; refunds and dispute awards are fee-free.
+/// 3. Buyer + seller + treasury + mediator/admin + escrow balances equal the
+///    total minted supply, so no action — valid or rejected — can mint,
+///    lose, or strand tokens.
 proptest! {
     #![proptest_config(ProptestConfig { cases: 1, max_shrink_iters: 0, .. ProptestConfig::default() })]
     #[test]
     fn randomized_escrow_actions_preserve_token_conservation(actions in prop::collection::vec(any::<u8>(), 10_000)) {
-        let t = TestEnv::setup();
+        let t = TestEnv::setup_with_fee(FUZZ_FEE_BPS);
         let escrow = EscrowContractClient::new(&t.env, &t.escrow_contract_id);
         let token = soroban_sdk::token::Client::new(&t.env, &t.token_contract_id);
         let asset_admin = soroban_sdk::token::StellarAssetClient::new(&t.env, &t.token_contract_id);
         let mut current: Option<u64> = None;
         let mut next_order = 1u32;
+        let mut total_minted: i128 = 10_000;
+        let mut fees_accrued: i128 = 0;
 
         for action in actions {
-            if current.is_none() && action % 7 == 0 {
+            // Released fees settle to the treasury permanently, so the buyer's
+            // working float shrinks over a long run. Top it up (and track the
+            // minted total) so `fund`/`deposit` failures late in the sequence
+            // stay genuine rejections rather than balance exhaustion.
+            if token.balance(&t.buyer) < 2 * FUZZ_ESCROW_AMOUNT {
+                asset_admin.mint(&t.buyer, &1_000);
+                total_minted += 1_000;
+            }
+
+            if current.is_none() && action % 9 == 0 {
                 let mut order = [0u8; 32];
                 order[..4].copy_from_slice(&next_order.to_be_bytes());
                 next_order = next_order.wrapping_add(1);
                 let order_id = BytesN::from_array(&t.env, &order);
-                if let Ok(Ok(id)) = escrow.try_create(&t.buyer, &t.seller, &t.token_contract_id, &100, &order_id, &1, &None, &None) {
+                if let Ok(Ok(id)) = escrow.try_create(&t.buyer, &t.seller, &t.token_contract_id, &FUZZ_ESCROW_AMOUNT, &order_id, &1, &None, &None) {
                     current = Some(id);
                 }
             } else if let Some(id) = current {
-                match action % 7 {
+                match action % 9 {
                     1 => { let _ = escrow.try_fund(&id, &t.buyer); }
                     2 => { let _ = escrow.try_dispute(&id, &t.buyer); }
                     3 => {
-                        let _ = escrow.try_release(&id, &t.buyer, &t.seller);
+                        // Full release: the fee is charged on the slice being
+                        // settled, so read the remaining principal first.
+                        let record = escrow.get_escrow(&id);
+                        let slice = record.amount - record.released_amount - record.refunded_amount;
+                        if let Ok(Ok(true)) = escrow.try_release(&id, &t.buyer, &t.seller) {
+                            fees_accrued += expected_release_fee(slice);
+                        }
                         // Recycle seller proceeds so the generated run can
                         // exercise many independent escrows without exhausting
                         // the fixture's initial token supply.
-                        if token.balance(&t.seller) >= 100 {
-                            token.transfer(&t.seller, &t.buyer, &100);
+                        let seller_balance = token.balance(&t.seller);
+                        if seller_balance > 0 {
+                            token.transfer(&t.seller, &t.buyer, &seller_balance);
                         }
                     }
                     4 => {
+                        // Partial release keeps the escrow active with the
+                        // unreleased remainder still held on-chain.
+                        if let Ok(Ok(_)) = escrow.try_partial_release(&id, &t.buyer, &FUZZ_PARTIAL_RELEASE_AMOUNT) {
+                            fees_accrued += expected_release_fee(FUZZ_PARTIAL_RELEASE_AMOUNT);
+                        }
+                        let seller_balance = token.balance(&t.seller);
+                        if seller_balance > 0 {
+                            token.transfer(&t.seller, &t.buyer, &seller_balance);
+                        }
+                    }
+                    5 => {
+                        // Partial refund returns tokens to the buyer without
+                        // any platform fee; status stays `Funded` until the
+                        // remaining balance reaches zero.
+                        let _ = escrow.try_partial_refund(&id, &t.seller, &FUZZ_PARTIAL_REFUND_AMOUNT);
+                    }
+                    6 => {
                         let timeout = escrow.get_escrow(&id).timeout_ledger;
                         t.env.ledger().with_mut(|l| l.sequence_number = l.sequence_number.max(timeout));
                         let _ = escrow.try_refund(&id, &t.buyer);
                     }
-                    5 => {
+                    7 => {
                         let _ = escrow.try_resolve_dispute_split(&id, &t._admin, &delego_escrow::DisputeResolutionAward {
-                            buyer_amount: 100,
+                            buyer_amount: FUZZ_ESCROW_AMOUNT,
                             seller_amount: 0,
                             mediator_fee: 0,
                             mediator_address: t._admin.clone(),
                         });
                     }
-                    _ => {
+                    8 => {
                         t.env.ledger().with_mut(|l| l.sequence_number = l.sequence_number.saturating_add(11));
                         let _ = escrow.try_cancel(&id, &t.seller, &soroban_sdk::symbol_short!("fuzz"));
                     }
+                    _ => {
+                        // Time-only action: advances the ledger so timeout- and
+                        // lockout-gated branches become reachable in later
+                        // iterations without mutating any balances.
+                        t.env.ledger().with_mut(|l| l.sequence_number = l.sequence_number.saturating_add(11));
+                    }
                 }
                 let record = escrow.get_escrow(&id);
-                if matches!(record.status, EscrowStatus::Released | EscrowStatus::Refunded | EscrowStatus::Cancelled) {
+                if matches!(
+                    record.status,
+                    EscrowStatus::Released
+                        | EscrowStatus::Refunded
+                        | EscrowStatus::Cancelled
+                        | EscrowStatus::CancelledByMutualConsent
+                        | EscrowStatus::SettledWithPartialRefund
+                ) {
                     current = None;
                 }
             }
 
-            let active_balance = current.map(|id| escrow.get_escrow(&id).amount).unwrap_or(0);
-            let fees = 0i128; // Fixture configures a zero fee rate.
-            prop_assert_eq!(token.balance(&t.escrow_contract_id), active_balance + fees,
-                "escrow token balance must equal active commitments plus accrued fees");
+            // Only funded/disputed (and the other fund-holding intermediate)
+            // escrows still custody tokens: a `Created` escrow is an unfunded
+            // intent, and terminal escrows have already disbursed everything.
+            // Release fees are transferred out at settlement time, so the
+            // escrow balance always equals the remaining principal exactly.
+            let active_balance = current
+                .map(|id| {
+                    let record = escrow.get_escrow(&id);
+                    match record.status {
+                        EscrowStatus::Funded
+                        | EscrowStatus::Disputed
+                        | EscrowStatus::Inspection
+                        | EscrowStatus::InitialRuling => {
+                            record.amount - record.released_amount - record.refunded_amount
+                        }
+                        _ => 0,
+                    }
+                })
+                .unwrap_or(0);
+            prop_assert_eq!(
+                token.balance(&t.escrow_contract_id),
+                active_balance,
+                "escrow token balance must equal the remaining principal of fund-holding escrows"
+            );
+            prop_assert_eq!(
+                token.balance(&t.treasury),
+                fees_accrued,
+                "treasury token balance must equal the accrued release fees"
+            );
+            let conserved = token.balance(&t.buyer)
+                + token.balance(&t.seller)
+                + token.balance(&t.treasury)
+                + token.balance(&t._admin)
+                + token.balance(&t.escrow_contract_id);
+            prop_assert_eq!(
+                conserved,
+                total_minted,
+                "buyer + seller + treasury + mediator + escrow balances must equal the minted supply"
+            );
         }
     }
 }
