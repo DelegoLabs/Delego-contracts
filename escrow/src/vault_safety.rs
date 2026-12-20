@@ -128,11 +128,11 @@ pub fn assert_can_withdraw_collateral(
     if withdraw_value < 0 {
         return Err(EscrowError::InvalidAmount);
     }
+    if withdraw_value > collateral_value {
+        return Err(EscrowError::InsufficientEscrowBalance);
+    }
     let collateral_after = collateral_value
         .checked_sub(withdraw_value)
         .ok_or(EscrowError::MathOverflow)?;
-    if collateral_after < 0 {
-        return Err(EscrowError::UnsafeHealthFactor);
-    }
     check_vault_health(env, vault_id, collateral_after, debt_value)
 }

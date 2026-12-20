@@ -35,18 +35,18 @@ pub trait BlendLendingPoolTrait {
     ///
     /// Returns the number of bTokens (supply shares) minted to the escrow.
     fn supply_to_pool(
-        env: Env,
-        pool: Address,
-        asset: Address,
+        env: &Env,
+        pool: &Address,
+        asset: &Address,
         amount: i128,
     ) -> Result<i128, EscrowError>;
 
     /// Burn `btoken_amount` bTokens held by the escrow in `pool` and return
     /// the underlying `asset` received (principal plus accrued interest).
     fn withdraw_from_pool(
-        env: Env,
-        pool: Address,
-        asset: Address,
+        env: &Env,
+        pool: &Address,
+        asset: &Address,
         btoken_amount: i128,
     ) -> Result<i128, EscrowError>;
 }
@@ -83,6 +83,20 @@ fn reserve(env: &Env, pool: &BlendPoolClient, asset: &Address) -> Result<(u32, i
     Ok((index, rate))
 }
 
+/// Reserve index and current bRate for `asset` in `pool`.
+pub fn reserve_of(env: &Env, pool: &Address, asset: &Address) -> Result<(u32, i128), EscrowError> {
+    reserve(env, &BlendPoolClient::new(env, pool), asset)
+}
+
+/// Supply bTokens held by the escrow contract in `pool` at reserve `index`.
+pub fn supply_shares(env: &Env, pool: &Address, index: u32) -> Result<i128, EscrowError> {
+    let owner = env.current_contract_address();
+    Ok(positions(&BlendPoolClient::new(env, pool), &owner)?
+        .supply
+        .get(index)
+        .unwrap_or(0))
+}
+
 fn positions(
     pool: &BlendPoolClient,
     owner: &Address,
@@ -103,21 +117,21 @@ fn validate_addresses(env: &Env, pool: &Address, asset: &Address) -> Result<(), 
 
 impl BlendLendingPoolTrait for BlendLendingPool {
     fn supply_to_pool(
-        env: Env,
-        pool: Address,
-        asset: Address,
+        env: &Env,
+        pool: &Address,
+        asset: &Address,
         amount: i128,
     ) -> Result<i128, EscrowError> {
         if amount <= 0 {
             return Err(EscrowError::ZeroAmount);
         }
-        validate_addresses(&env, &pool, &asset)?;
+        validate_addresses(env, pool, asset)?;
         let owner = env.current_contract_address();
-        let client = BlendPoolClient::new(&env, &pool);
-        let (index, _) = reserve(&env, &client, &asset)?;
+        let client = BlendPoolClient::new(env, pool);
+        let (index, _) = reserve(env, &client, asset)?;
         let before = positions(&client, &owner)?;
         let previous = before.supply.get(index).unwrap_or(0);
-        let token = token::Client::new(&env, &asset);
+        let token = token::Client::new(env, asset);
         let balance = token.balance(&owner);
         if balance < amount {
             return Err(EscrowError::InsufficientEscrowBalance);
@@ -125,18 +139,18 @@ impl BlendLendingPoolTrait for BlendLendingPool {
 
         // Authorize only the exact nested transfer escrow -> pool.
         env.authorize_as_current_contract(vec![
-            &env,
+            env,
             InvokerContractAuthEntry::Contract(SubContractInvocation {
                 context: ContractContext {
                     contract: asset.clone(),
                     fn_name: symbol_short!("transfer"),
-                    args: (owner.clone(), pool.clone(), amount).into_val(&env),
+                    args: (owner.clone(), pool.clone(), amount).into_val(env),
                 },
-                sub_invocations: vec![&env],
+                sub_invocations: vec![env],
             }),
         ]);
         let requests = vec![
-            &env,
+            env,
             Request {
                 request_type: SUPPLY,
                 address: asset.clone(),
@@ -164,27 +178,29 @@ impl BlendLendingPoolTrait for BlendLendingPool {
         {
             return Err(EscrowError::BlendSupplyFailed);
         }
+        // Defence in depth: never leave a standing allowance to the pool.
+        crate::token_safety::revoke_allowance_safe(env, asset, pool);
 
         env.events().publish(
             (symbol_short!("escrow"), symbol_short!("bla_sup")),
-            (pool, asset, amount, minted),
+            (pool.clone(), asset.clone(), amount, minted),
         );
         Ok(minted)
     }
 
     fn withdraw_from_pool(
-        env: Env,
-        pool: Address,
-        asset: Address,
+        env: &Env,
+        pool: &Address,
+        asset: &Address,
         btoken_amount: i128,
     ) -> Result<i128, EscrowError> {
         if btoken_amount <= 0 {
             return Err(EscrowError::ZeroAmount);
         }
-        validate_addresses(&env, &pool, &asset)?;
+        validate_addresses(env, pool, asset)?;
         let owner = env.current_contract_address();
-        let client = BlendPoolClient::new(&env, &pool);
-        let (index, rate) = reserve(&env, &client, &asset)?;
+        let client = BlendPoolClient::new(env, pool);
+        let (index, rate) = reserve(env, &client, asset)?;
         let before = positions(&client, &owner)?;
         let previous = before.supply.get(index).unwrap_or(0);
         if previous < btoken_amount {
@@ -197,10 +213,10 @@ impl BlendLendingPoolTrait for BlendLendingPool {
             return Err(EscrowError::BlendWithdrawFailed);
         }
 
-        let token = token::Client::new(&env, &asset);
+        let token = token::Client::new(env, asset);
         let balance = token.balance(&owner);
         let requests = vec![
-            &env,
+            env,
             Request {
                 request_type: WITHDRAW,
                 address: asset.clone(),
@@ -230,7 +246,7 @@ impl BlendLendingPoolTrait for BlendLendingPool {
 
         env.events().publish(
             (symbol_short!("escrow"), symbol_short!("bla_wdr")),
-            (pool, asset, burnt, received),
+            (pool.clone(), asset.clone(), burnt, received),
         );
         Ok(received)
     }
