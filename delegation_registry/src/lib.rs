@@ -408,6 +408,25 @@ pub struct DelegationKeyRevokedEvent {
     pub timestamp: u64,
 }
 
+/// Emitted when a delegation is rolled back to a previous version.
+#[contracttype]
+#[allow(missing_docs)]
+#[derive(Clone, Debug)]
+pub struct DelegationRolledBackEvent {
+    /// Unique delegation identifier.
+    pub delegation_id: u64,
+    /// Address of the delegation owner.
+    pub owner: Address,
+    /// Version the delegation was at before the rollback.
+    pub from_version: u32,
+    /// Snapshot version the delegation was rolled back to.
+    pub target_version: u32,
+    /// New version assigned by the rollback.
+    pub new_version: u32,
+    /// Ledger timestamp of the event.
+    pub timestamp: u64,
+}
+
 /// Emitted when a sub-account is created.
 #[contracttype]
 #[allow(missing_docs)]
@@ -563,6 +582,40 @@ pub struct MerchantFilterSetEvent {
     pub delegation_id: u64,
     pub is_strict_whitelist: bool,
     pub max_per_merchant_stroops: i128,
+    pub timestamp: u64,
+}
+
+/// Emitted when a spend is recorded against a delegation's sliding-window
+/// rate limit (issue #494).
+#[contracttype]
+#[allow(missing_docs)]
+#[derive(Clone, Debug)]
+pub struct SpendRecordedEvent {
+    /// Unique delegation identifier.
+    pub delegation_id: u64,
+    /// Amount recorded for this spend, in stroops.
+    pub amount_stroops: i128,
+    /// Accumulated spend in the current window after this record, in stroops.
+    pub window_spent_stroops: i128,
+    /// Ledger sequence at which the spend was recorded.
+    pub ledger: u32,
+}
+
+/// Emitted when a merchant checkout is authorized against a delegation's
+/// merchant whitelist filter (issue #493).
+#[contracttype]
+#[allow(missing_docs)]
+#[derive(Clone, Debug)]
+pub struct MerchantCheckoutAuthorizedEvent {
+    /// Unique delegation identifier.
+    pub delegation_id: u64,
+    /// Merchant the checkout is with.
+    pub merchant: Address,
+    /// Checkout amount authorized, in stroops.
+    pub amount_stroops: i128,
+    /// Cumulative stroops tracked against this merchant after authorization.
+    pub total_spent_stroops: i128,
+    /// Ledger timestamp of the event.
     pub timestamp: u64,
 }
 
@@ -1719,7 +1772,12 @@ impl DelegationRegistry {
 
         Self::validate_rollback_security(&record, &snapshot.record)?;
 
+        // The nonce is monotonic: `revoke_delegation_key` invalidates all
+        // prior authorizations by incrementing it, so a rollback must never
+        // restore an older snapshot's lower nonce and re-enable revoked keys.
+        let current_nonce = record.nonce;
         record = snapshot.record;
+        record.nonce = current_nonce;
 
         // Re-validate snapshot liveness on rollback: if the restored
         // snapshot's expiry has already passed, mark it Expired instead of
@@ -1737,7 +1795,34 @@ impl DelegationRegistry {
             .set(&DataKey::Delegation(delegation_id), &record);
         Self::write_delegation_v2(&env, &record);
 
+        // Keep the standalone nonce key in sync with the preserved nonce.
+        env.storage()
+            .persistent()
+            .set(&DataKey::DelegationNonce(delegation_id), &record.nonce);
+        env.storage().persistent().extend_ttl(
+            &DataKey::DelegationNonce(delegation_id),
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
         Self::store_snapshot(&env, delegation_id, &record);
+
+        // Topics: (contract, action, entity_id) — entity_id is the delegation id.
+        env.events().publish(
+            (
+                EVENT_TOPIC_CONTRACT,
+                symbol_short!("rollback"),
+                delegation_id,
+            ),
+            DelegationRolledBackEvent {
+                delegation_id,
+                owner: record.owner.clone(),
+                from_version: current_version,
+                target_version,
+                new_version: record.version,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
 
         if expired_on_restore {
             // Topics: (contract, action, entity_id) — entity_id is the delegation id.
@@ -2203,6 +2288,11 @@ impl DelegationRegistry {
         let record =
             Self::load_delegation_by_id(&env, delegation_id).ok_or(DelegationError::NotFound)?;
 
+        // Only the permissions contract may record spend: `agent_id` is
+        // public on the record, so without this check any third party could
+        // call in and exhaust the sliding-window rate limit (DoS).
+        record.permissions_contract.require_auth();
+
         if record.status != DelegationStatus::Active {
             return Err(DelegationError::NotActive);
         }
@@ -2230,7 +2320,12 @@ impl DelegationRegistry {
             limit.window_start_ledger = current_ledger;
         }
 
-        let projected_spend = limit.current_window_spend.saturating_add(proposed_amount);
+        // checked_add, not saturating_add: saturation would pin the
+        // accumulator at i128::MAX and let further spends bypass the cap.
+        let projected_spend = limit
+            .current_window_spend
+            .checked_add(proposed_amount)
+            .ok_or(DelegationError::SpendRateLimitExceeded)?;
         if projected_spend > limit.max_window_spend_stroops {
             return Err(DelegationError::SpendRateLimitExceeded);
         }
@@ -2246,6 +2341,21 @@ impl DelegationRegistry {
         // Keep the delegation and its owner index alive while it's actively
         // being spent against, same as the other liveness-checking entrypoints.
         Self::bump_delegation(&env, delegation_id, &record.owner);
+
+        // Topics: (contract, action, entity_id) — entity_id is the delegation id.
+        env.events().publish(
+            (
+                EVENT_TOPIC_CONTRACT,
+                symbol_short!("spnd_rec"),
+                delegation_id,
+            ),
+            SpendRecordedEvent {
+                delegation_id,
+                amount_stroops: proposed_amount,
+                window_spent_stroops: limit.current_window_spend,
+                ledger: current_ledger,
+            },
+        );
 
         Ok(limit)
     }
@@ -3641,6 +3751,11 @@ impl DelegationRegistry {
         let record =
             Self::load_delegation_by_id(&env, delegation_id).ok_or(DelegationError::NotFound)?;
 
+        // Only the permissions contract may authorize spend: `agent_id` is
+        // public on the record, so without this check any third party could
+        // call in and exhaust the per-merchant spend cap (DoS).
+        record.permissions_contract.require_auth();
+
         if record.status != DelegationStatus::Active {
             return Err(DelegationError::NotActive);
         }
@@ -3663,6 +3778,7 @@ impl DelegationRegistry {
             // No filter configured: unrestricted with respect to merchants.
             None => {
                 Self::bump_delegation(&env, delegation_id, &record.owner);
+                Self::publish_checkout_authorized(&env, delegation_id, &merchant, amount, amount);
                 return Ok(amount);
             }
         };
@@ -3676,6 +3792,7 @@ impl DelegationRegistry {
             // Not strictly enforced: allow, uncapped, since this merchant
             // was never given a per-merchant limit to track against.
             Self::bump_delegation(&env, delegation_id, &record.owner);
+            Self::publish_checkout_authorized(&env, delegation_id, &merchant, amount, amount);
             return Ok(amount);
         }
 
@@ -3698,8 +3815,34 @@ impl DelegationRegistry {
         );
 
         Self::bump_delegation(&env, delegation_id, &record.owner);
+        Self::publish_checkout_authorized(&env, delegation_id, &merchant, amount, new_total);
 
         Ok(new_total)
+    }
+
+    /// Publishes [`MerchantCheckoutAuthorizedEvent`] on the standard
+    /// `(contract, action, entity_id)` topic pattern.
+    fn publish_checkout_authorized(
+        env: &Env,
+        delegation_id: u64,
+        merchant: &Address,
+        amount_stroops: i128,
+        total_spent_stroops: i128,
+    ) {
+        env.events().publish(
+            (
+                EVENT_TOPIC_CONTRACT,
+                symbol_short!("mrch_chk"),
+                delegation_id,
+            ),
+            MerchantCheckoutAuthorizedEvent {
+                delegation_id,
+                merchant: merchant.clone(),
+                amount_stroops,
+                total_spent_stroops,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
     }
 }
 
