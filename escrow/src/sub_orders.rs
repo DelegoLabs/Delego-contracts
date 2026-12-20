@@ -97,25 +97,41 @@ pub fn all_terminal(orders: &Vec<SubOrder>) -> bool {
 
 /// Parent status once every sub-order is terminal.
 ///
-/// Mixed terminal outcomes (some released, some refunded) resolve to
-/// `Released` whenever any slice was paid out; otherwise `Refunded`.
+/// Every slice released resolves to `Released`, no slice released to
+/// `Refunded`, and mixed outcomes (some released, some refunded/cancelled)
+/// to `SettledWithPartialRefund` so the parent status agrees with its
+/// released/refunded accounting (issue #833).
 pub fn parent_terminal_status(orders: &Vec<SubOrder>) -> Option<EscrowStatus> {
     if !all_terminal(orders) {
         return None;
     }
     let mut any_released = false;
+    let mut any_unreleased = false;
     for i in 0..orders.len() {
         let order = orders.get(i)?;
         if order.status == EscrowStatus::Released {
             any_released = true;
-            break;
+        } else {
+            any_unreleased = true;
         }
     }
-    Some(if any_released {
-        EscrowStatus::Released
-    } else {
-        EscrowStatus::Refunded
+    Some(match (any_released, any_unreleased) {
+        (true, false) => EscrowStatus::Released,
+        (true, true) => EscrowStatus::SettledWithPartialRefund,
+        _ => EscrowStatus::Refunded,
     })
+}
+
+/// True when any registered sub-order is still `Disputed`.
+pub fn any_disputed(orders: &Vec<SubOrder>) -> bool {
+    for i in 0..orders.len() {
+        if let Some(order) = orders.get(i) {
+            if order.status == EscrowStatus::Disputed {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// When every sub-order is terminal, mark the parent escrow completed.
@@ -339,7 +355,32 @@ mod tests {
         assert_eq!(parent_after_a, None);
 
         let (_, parent_after_b) = resolve(&env, 9, 2, EscrowStatus::Refunded).unwrap();
-        assert_eq!(parent_after_b, Some(EscrowStatus::Released));
+        // Mixed release/refund outcomes settle as a partial refund (#833).
+        assert_eq!(parent_after_b, Some(EscrowStatus::SettledWithPartialRefund));
         assert!(all_terminal(&get(&env, 9)));
+    }
+
+    #[test]
+    fn parent_terminal_status_distinguishes_outcomes() {
+        let env = Env::default();
+        let (_a, _b, mut orders) = funded_pair(&env);
+        let set = |orders: &mut Vec<SubOrder>, i: u32, st: EscrowStatus| {
+            let mut o = orders.get(i).unwrap();
+            o.status = st;
+            orders.set(i, o);
+        };
+        set(&mut orders, 0, EscrowStatus::Released);
+        set(&mut orders, 1, EscrowStatus::Released);
+        assert_eq!(parent_terminal_status(&orders), Some(EscrowStatus::Released));
+        set(&mut orders, 1, EscrowStatus::Refunded);
+        assert_eq!(
+            parent_terminal_status(&orders),
+            Some(EscrowStatus::SettledWithPartialRefund)
+        );
+        set(&mut orders, 0, EscrowStatus::Refunded);
+        assert_eq!(parent_terminal_status(&orders), Some(EscrowStatus::Refunded));
+        set(&mut orders, 0, EscrowStatus::Disputed);
+        assert_eq!(parent_terminal_status(&orders), None);
+        assert!(any_disputed(&orders));
     }
 }

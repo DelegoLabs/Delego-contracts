@@ -1,6 +1,7 @@
 //! Opt-in, per-escrow accounting over Blend's non-collateral supply positions.
 //! Failed pool calls or principal shortfalls abort the enclosing transaction.
 use crate::checkpoint::{self, CheckpointError};
+use crate::EscrowError;
 use delego_interfaces::blend::{underlying, BlendPoolClient, Request, SUPPLY, WITHDRAW};
 use soroban_sdk::{
     auth::{ContractContext, InvokerContractAuthEntry, SubContractInvocation},
@@ -165,8 +166,13 @@ fn reserve(env: &Env, pool: &BlendPoolClient, asset: &Address) -> (u32, i128) {
 
 /// Supply only this escrow's actual deposit. Never borrows or supplies collateral.
 /// An unconfigured escrow retains the existing custody behavior.
-pub fn fund(env: &Env, id: u64, asset: &Address, amount: i128) {
-    let Some(cfg) = config(env, id) else { return };
+///
+/// Returns `Ok(true)` only when the deposit was actually supplied to the
+/// pool, and `Ok(false)` when it stayed in escrow custody (unconfigured or
+/// detached pool), so callers only arm stake-specific guards for real
+/// positions (issue #831).
+pub fn fund(env: &Env, id: u64, asset: &Address, amount: i128) -> Result<bool, EscrowError> {
+    let Some(cfg) = config(env, id) else { return Ok(false) };
     if is_pool_detached(env, &cfg.lending_pool_contract) {
         // A detached pool never receives new funds; the deposit stays in the
         // escrow's own custody (issue #597).
@@ -174,7 +180,7 @@ pub fn fund(env: &Env, id: u64, asset: &Address, amount: i128) {
             (symbol_short!("escrow"), symbol_short!("bl_skip"), id),
             amount,
         );
-        return;
+        return Ok(false);
     }
     let key = Key::BlendPosition(id);
     if env.storage().persistent().has(&key) {
@@ -243,6 +249,7 @@ pub fn fund(env: &Env, id: u64, asset: &Address, amount: i128) {
         (symbol_short!("escrow"), symbol_short!("bl_supply"), id),
         (amount, shares),
     );
+    Ok(true)
 }
 
 /// Return the entire position to custody before ANY payout for this escrow.
