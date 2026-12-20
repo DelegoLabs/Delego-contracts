@@ -159,14 +159,18 @@ impl EscrowFulfillmentPhase {
 pub fn verify_fulfillment_phase_consistency(record: &EscrowRecord) -> bool {
     match EscrowFulfillmentPhase::of(record) {
         EscrowFulfillmentPhase::Unfunded => record.status == EscrowStatus::Created,
-        EscrowFulfillmentPhase::Funded => record.status == EscrowStatus::Funded,
-        EscrowFulfillmentPhase::InInspection => record.status == EscrowStatus::Inspection,
-        EscrowFulfillmentPhase::Disputed => {
-            matches!(
-                record.status,
-                EscrowStatus::Disputed | EscrowStatus::InitialRuling
-            )
+        EscrowFulfillmentPhase::Funded => {
+            record.status == EscrowStatus::Funded && !record.flags.has_flag(ESCROW_FLAG_DISPUTED)
         }
+        EscrowFulfillmentPhase::InInspection => record.status == EscrowStatus::Inspection,
+        // `of` maps a `Funded` escrow carrying the disputed flag to `Disputed`
+        // (a dispute raised but not yet moved to the `Disputed` status), so
+        // that pair must be accepted here as well.
+        EscrowFulfillmentPhase::Disputed => match record.status {
+            EscrowStatus::Disputed | EscrowStatus::InitialRuling => true,
+            EscrowStatus::Funded => record.flags.has_flag(ESCROW_FLAG_DISPUTED),
+            _ => false,
+        },
         EscrowFulfillmentPhase::Settled => matches!(
             record.status,
             EscrowStatus::Released
@@ -281,26 +285,29 @@ pub fn verify_monotonic_distributions(
 /// Invariant 7: Valid State Machine Transitions
 ///
 /// Mathematical Definition:
-///   Let Σ = {Created, Funded, Released, Refunded, Disputed, Cancelled} be the state space.
+///   Let Σ = {Created, Funded, Inspection, Disputed, InitialRuling, Released,
+///            Refunded, Cancelled, CancelledByMutualConsent,
+///            SettledWithPartialRefund} be the state space.
 ///   Let T ⊆ Σ × Σ be the valid transition relation:
-///   
+///
 ///   T = {
-///     (Created, Funded),
-///     (Created, Cancelled),
-///     (Funded, Released),
-///     (Funded, Refunded),
-///     (Funded, Disputed),
-///     (Funded, Cancelled),
-///     (Disputed, Released),
-///     (Disputed, Refunded),
-///     (Disputed, Cancelled)
+///     (Created, Funded), (Created, Cancelled), (Created, CancelledByMutualConsent),
+///     (Funded, Inspection), (Funded, Released), (Funded, Refunded),
+///     (Funded, Disputed), (Funded, Cancelled), (Funded, CancelledByMutualConsent),
+///     (Funded, SettledWithPartialRefund),
+///     (Inspection, Released), (Inspection, Refunded), (Inspection, Disputed),
+///     (Inspection, SettledWithPartialRefund),
+///     (Disputed, Released), (Disputed, Refunded), (Disputed, Cancelled),
+///     (Disputed, InitialRuling), (Disputed, SettledWithPartialRefund),
+///     (InitialRuling, Released), (InitialRuling, Refunded)
 ///   }
 ///
 ///   For any state transition (s, s'): (s, s') ∈ T ∨ s = s'
 ///
 /// Plain English:
 ///   State transitions must follow the allowed state machine diagram.
-///   Terminal states (Released, Refunded, Cancelled) cannot transition to any other state.
+///   Terminal states (Released, Refunded, Cancelled, CancelledByMutualConsent,
+///   SettledWithPartialRefund) cannot transition to any other state.
 ///
 /// Security Property:
 ///   Enforces valid lifecycle progression and prevents invalid state jumps.
@@ -315,15 +322,32 @@ pub fn is_valid_transition(from: &EscrowStatus, to: &EscrowStatus) -> bool {
     // Define valid transition table
     matches!(
         (from, to),
+        // Funding / pre-funding cancellation.
         (Created, Funded)
             | (Created, Cancelled)
+            | (Created, CancelledByMutualConsent)
+            // Funded escrow outcomes.
+            | (Funded, Inspection)
             | (Funded, Released)
             | (Funded, Refunded)
             | (Funded, Disputed)
             | (Funded, Cancelled)
+            | (Funded, CancelledByMutualConsent)
+            | (Funded, SettledWithPartialRefund)
+            // Buyer inspection period.
+            | (Inspection, Released)
+            | (Inspection, Refunded)
+            | (Inspection, Disputed)
+            | (Inspection, SettledWithPartialRefund)
+            // Dispute resolution (direct or via a two-tier initial ruling).
             | (Disputed, Released)
             | (Disputed, Refunded)
             | (Disputed, Cancelled)
+            | (Disputed, InitialRuling)
+            | (Disputed, SettledWithPartialRefund)
+            // Appeal window closes with a final (possibly appealed) ruling.
+            | (InitialRuling, Released)
+            | (InitialRuling, Refunded)
     )
 }
 
@@ -594,5 +618,119 @@ mod tests {
 
         let awaiting = mock_escrow(&env, 1000, 0, 0, EscrowStatus::Funded);
         assert!(verify_all_invariants(&awaiting));
+    }
+
+    const ALL_STATUSES: [EscrowStatus; 10] = [
+        EscrowStatus::Created,
+        EscrowStatus::Funded,
+        EscrowStatus::Inspection,
+        EscrowStatus::Released,
+        EscrowStatus::Refunded,
+        EscrowStatus::Disputed,
+        EscrowStatus::Cancelled,
+        EscrowStatus::InitialRuling,
+        EscrowStatus::CancelledByMutualConsent,
+        EscrowStatus::SettledWithPartialRefund,
+    ];
+
+    /// Exhaustive check of every `(from, to)` pair against the lifecycle the
+    /// contract entry points actually implement (issue #836).
+    #[test]
+    fn test_every_transition_pair() {
+        use EscrowStatus::*;
+        let allowed = [
+            (Created, Funded),
+            (Created, Cancelled),
+            (Created, CancelledByMutualConsent),
+            (Funded, Inspection),
+            (Funded, Released),
+            (Funded, Refunded),
+            (Funded, Disputed),
+            (Funded, Cancelled),
+            (Funded, CancelledByMutualConsent),
+            (Funded, SettledWithPartialRefund),
+            (Inspection, Released),
+            (Inspection, Refunded),
+            (Inspection, Disputed),
+            (Inspection, SettledWithPartialRefund),
+            (Disputed, Released),
+            (Disputed, Refunded),
+            (Disputed, Cancelled),
+            (Disputed, InitialRuling),
+            (Disputed, SettledWithPartialRefund),
+            (InitialRuling, Released),
+            (InitialRuling, Refunded),
+        ];
+        for from in ALL_STATUSES.iter() {
+            for to in ALL_STATUSES.iter() {
+                let expected =
+                    from == to || allowed.iter().any(|(f, t)| f == from && t == to);
+                assert_eq!(
+                    is_valid_transition(from, to),
+                    expected,
+                    "transition {:?} -> {:?}",
+                    from,
+                    to
+                );
+            }
+        }
+    }
+
+    /// Every lifecycle path driven by the contract is accepted end to end.
+    #[test]
+    fn test_lifecycle_paths_valid() {
+        use EscrowStatus::*;
+        let paths: [&[EscrowStatus]; 7] = [
+            &[Created, Funded, Inspection, Released],
+            &[Created, Funded, Inspection, Disputed, InitialRuling, Refunded],
+            &[Created, Funded, Disputed, InitialRuling, Released],
+            &[Created, Funded, Disputed, SettledWithPartialRefund],
+            &[Created, Funded, Inspection, SettledWithPartialRefund],
+            &[Created, Funded, CancelledByMutualConsent],
+            &[Created, CancelledByMutualConsent],
+        ];
+        for path in paths.iter() {
+            for pair in path.windows(2) {
+                assert!(
+                    is_valid_transition(&pair[0], &pair[1]),
+                    "{:?} -> {:?} rejected",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+    }
+
+    /// `EscrowFulfillmentPhase::of` and the consistency check never disagree,
+    /// with or without the disputed flag (issue #836).
+    #[test]
+    fn test_phase_consistency_for_every_status_and_flag() {
+        let env = Env::default();
+        for status in ALL_STATUSES.iter() {
+            for disputed in [false, true] {
+                let mut record = mock_escrow(&env, 1000, 0, 0, status.clone());
+                if disputed {
+                    record.flags.set_flag(ESCROW_FLAG_DISPUTED);
+                }
+                assert!(
+                    verify_fulfillment_phase_consistency(&record),
+                    "{:?} (disputed flag = {}) is inconsistent",
+                    status,
+                    disputed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_funded_with_disputed_flag_is_disputed_phase() {
+        let env = Env::default();
+        let mut record = mock_escrow(&env, 1000, 0, 0, EscrowStatus::Funded);
+        record.flags.set_flag(ESCROW_FLAG_DISPUTED);
+        assert_eq!(
+            EscrowFulfillmentPhase::of(&record),
+            EscrowFulfillmentPhase::Disputed
+        );
+        assert!(verify_fulfillment_phase_consistency(&record));
     }
 }

@@ -60,7 +60,7 @@ pub struct QueuedAdminAction {
 
 #[contracttype]
 #[derive(Clone)]
-enum AdminActionKey {
+pub(crate) enum AdminActionKey {
     Guardian,
     LastId,
     Proposal(u64),
@@ -303,9 +303,14 @@ impl EscrowContract {
     /// Inspect pending arguments and both execution thresholds. Executed or
     /// expired proposals return `None`; expiry never authorizes execution.
     pub fn get_admin_action(env: Env, id: u64) -> Option<QueuedAdminAction> {
-        env.storage()
-            .persistent()
-            .get(&AdminActionKey::Proposal(id))
+        let key = AdminActionKey::Proposal(id);
+        let proposal: Option<QueuedAdminAction> = env.storage().persistent().get(&key);
+        if proposal.is_some() {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, PERSISTENT_BUMP_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        }
+        proposal
     }
 
     /// Veto a proposal, including after unlock until it has been executed.
@@ -458,10 +463,16 @@ impl EscrowContract {
 
     /// Whether a courier public key is currently authorized.
     pub fn is_authorized_courier(env: Env, key: BytesN<32>) -> bool {
-        env.storage()
-            .persistent()
-            .get::<_, bool>(&AdminActionKey::Courier(key))
-            .unwrap_or(false)
+        let storage_key = AdminActionKey::Courier(key);
+        let authorized = env.storage().persistent().get::<_, bool>(&storage_key);
+        if authorized.is_some() {
+            env.storage().persistent().extend_ttl(
+                &storage_key,
+                PERSISTENT_BUMP_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+        authorized.unwrap_or(false)
     }
 
     /// Persist the tiered fee table used for volume-based commission discounts.
