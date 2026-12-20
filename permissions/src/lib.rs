@@ -205,6 +205,14 @@ pub const DEFAULT_VERIFICATION_GRACE_PERIOD_SECS: u64 = 2_592_000;
 /// Maximum configurable verification grace period (30 days).
 pub const MAX_VERIFICATION_GRACE_PERIOD_SECS: u64 = 2_592_000;
 
+/// TTL threshold for instance storage keys (~10 days at 5s ledger interval).
+/// Instance keys with TTL below this threshold will have their TTL extended.
+pub const INSTANCE_TTL_THRESHOLD: u32 = 172_800;
+
+/// TTL bump amount for instance storage keys (~30 days at 5s ledger interval).
+/// Active instance keys are bumped by this amount to prevent archival/eviction.
+pub const INSTANCE_TTL_BUMP: u32 = 518_400;
+
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -1676,10 +1684,13 @@ pub fn bump_persistent_ttl(env: &Env, key: &DataKey) {
         .extend_ttl(key, PERMISSION_TTL_THRESHOLD, PERMISSION_TTL_BUMP);
 }
 
-/// Placeholder for instance-storage TTL extension.
-pub fn bump_instance_ttl(_env: &Env) {
-    // Instance keys that need TTL bumping are tracked separately;
-    // this is a no-op for now since instance keys are managed differently.
+/// Extends the TTL on instance storage keys when they fall below
+/// [`INSTANCE_TTL_THRESHOLD`]. This prevents critical instance keys from being
+/// evicted during archival.
+pub fn bump_instance_ttl(env: &Env) {
+    env.storage()
+        .instance()
+        .extend_ttl(INSTANCE_TTL_THRESHOLD, INSTANCE_TTL_BUMP);
 }
 
 /// Extends the TTL on a persistent storage key if it falls below the threshold.
@@ -1854,6 +1865,7 @@ impl PermissionsContract {
             &DataKey::VerificationPolicy,
             &VerificationPolicy { required },
         );
+        bump_instance_ttl(&env);
         Ok(())
     }
 
@@ -1877,6 +1889,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::VerificationGracePeriodSecs, &secs);
+        bump_instance_ttl(&env);
         Ok(())
     }
 
@@ -4176,6 +4189,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::RelayerKey(delegate.clone()), &public_key);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (
@@ -6120,6 +6134,7 @@ impl PermissionsContract {
             panic!("Admin already set");
         }
         env.storage().instance().set(&DataKey::Admin, &admin);
+        bump_instance_ttl(&env);
     }
 
     /// Propose a new admin as part of a two-step admin transfer.
@@ -6142,6 +6157,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::PendingAdmin, &new_admin);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("adm_prop")),
@@ -6173,6 +6189,7 @@ impl PermissionsContract {
             .ok_or(PermissionError::NotFound)?;
         env.storage().instance().set(&DataKey::Admin, &caller);
         env.storage().instance().remove(&DataKey::PendingAdmin);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("adm_acc")),
@@ -6208,6 +6225,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::FrozenRelayer(relayer.clone()), &true);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("rlyr_frz")),
@@ -6234,6 +6252,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::FrozenRelayer(relayer.clone()), &false);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("rlyrunfrz")),
@@ -6438,6 +6457,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::GrantPauseState, &state);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("gpaused")),
@@ -6462,6 +6482,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::GrantPauseState, &state);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("gpaused")),
@@ -6500,6 +6521,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::InactivityThreshold, &threshold_seconds);
+        bump_instance_ttl(&env);
         Ok(())
     }
 
@@ -6606,7 +6628,8 @@ impl PermissionsContract {
         if record.status != PermissionStatus::Active {
             return Ok(false);
         }
-        if env.ledger().sequence() < record.expires_at_ledger {
+        let effective_expiry = Self::effective_expiry(&env, &record);
+        if env.ledger().sequence() < effective_expiry {
             return Ok(false);
         }
 
@@ -6638,8 +6661,9 @@ impl PermissionsContract {
         for (owner, delegate) in pairs.iter() {
             let key = DataKey::Permission(owner.clone(), delegate.clone());
             if let Some(mut record) = env.storage().persistent().get::<_, PermissionRecord>(&key) {
+                let effective_expiry = Self::effective_expiry(&env, &record);
                 if record.status == PermissionStatus::Active
-                    && env.ledger().sequence() >= record.expires_at_ledger
+                    && env.ledger().sequence() >= effective_expiry
                 {
                     record.status = PermissionStatus::Expired;
                     env.storage().persistent().set(&key, &record);
@@ -6873,6 +6897,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::MinSpendInterval, &interval);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (
@@ -6921,6 +6946,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::MinSpendIntervalSecs, &secs);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (
@@ -6999,6 +7025,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::RollingWindowConfig, &config);
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("rwset")),
@@ -7055,6 +7082,7 @@ impl PermissionsContract {
         env.storage()
             .instance()
             .set(&DataKey::AllowSelfDelegation, &allow);
+        bump_instance_ttl(&env);
         Ok(())
     }
 
@@ -7077,6 +7105,7 @@ impl PermissionsContract {
                 .instance()
                 .set(&DataKey::SchemaRegistry, &registry);
         }
+        bump_instance_ttl(&env);
 
         env.events().publish(
             (
@@ -7313,13 +7342,13 @@ impl PermissionsContract {
             .ok_or(PermissionError::PermissionNotFound)?;
 
         let active = matches!(record.status, PermissionStatus::Active)
-            && env.ledger().sequence() < record.expires_at_ledger;
+            && env.ledger().sequence() < Self::effective_expiry(&env, &record);
 
         Ok(PermissionReceipt {
             owner,
             delegate,
             limit: record.limit_total,
-            expires_at_ledger: record.expires_at_ledger,
+            expires_at_ledger: Self::effective_expiry(&env, &record),
             active,
         })
     }
@@ -7455,8 +7484,9 @@ impl PermissionsContract {
             PermissionStatus::Active | PermissionStatus::Expired => {}
         }
 
-        // Check ledger-based expiry.
-        if env.ledger().sequence() >= record.expires_at_ledger {
+        // Check ledger-based expiry, considering parent-inherited expiry.
+        let effective_expiry = Self::effective_expiry(&env, &record);
+        if env.ledger().sequence() >= effective_expiry {
             return DelegateStatusView {
                 active: false,
                 reason: Symbol::new(&env, "expired"),
@@ -7492,7 +7522,8 @@ impl PermissionsContract {
         let key = DataKey::Permission(owner.clone(), delegate.clone());
         let record: PermissionRecord = env.storage().persistent().get(&key)?;
 
-        let is_expired = env.ledger().sequence() >= record.expires_at_ledger;
+        let effective_expiry = Self::effective_expiry(&env, &record);
+        let is_expired = env.ledger().sequence() >= effective_expiry;
         let effective_status = if is_expired && record.status == PermissionStatus::Active {
             PermissionStatus::Expired
         } else {
@@ -7798,7 +7829,7 @@ mod recurring_quota_tests;
 #[cfg(test)]
 mod ttl_guard_tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
+    use soroban_sdk::testutils::{Address as _, Ledger, storage::Instance as _};
 
     const SEQUENCE: u32 = 100;
 
@@ -7878,5 +7909,99 @@ mod ttl_guard_tests {
         let record = client.get_permission(&delegate, &child);
         assert_eq!(record.status, PermissionStatus::Active);
         assert_eq!(record.expires_at_ledger, SEQUENCE + 1);
+    }
+
+    #[test]
+    fn admin_config_writes_extend_instance_ttl() {
+        let env = Env::default();
+        env.ledger().set_max_entry_ttl(1_000_000);
+        env.ledger().set_min_persistent_entry_ttl(1_000);
+        env.ledger().set_sequence_number(100);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+        let admin = Address::generate(&env);
+
+        // Initial admin set
+        client.set_admin(&admin);
+
+        // Get initial instance TTL
+        let initial_ttl = env.as_contract(&contract_id, || {
+            env.storage().instance().get_ttl(&DataKey::Admin)
+        });
+        assert!(initial_ttl >= INSTANCE_TTL_THRESHOLD);
+
+        // Advance ledger to let TTL decay below threshold
+        let decay = initial_ttl - INSTANCE_TTL_THRESHOLD + 100;
+        env.ledger().set_sequence_number(100 + decay);
+
+        // Verify TTL is now below threshold
+        let ttl_before = env.as_contract(&contract_id, || {
+            env.storage().instance().get_ttl(&DataKey::Admin)
+        });
+        assert!(ttl_before < INSTANCE_TTL_THRESHOLD);
+
+        // Call set_verification_policy (another instance write)
+        client.set_verification_policy(&admin, &2u32);
+
+        // Verify TTL was bumped
+        let ttl_after = env.as_contract(&contract_id, || {
+            env.storage().instance().get_ttl(&DataKey::Admin)
+        });
+        assert!(ttl_after >= INSTANCE_TTL_BUMP);
+        assert!(ttl_after > ttl_before);
+    }
+
+    #[test]
+    fn child_permission_inherits_parent_expiry() {
+        let env = Env::default();
+        env.ledger().set_max_entry_ttl(1_000_000);
+        env.ledger().set_min_persistent_entry_ttl(1_000);
+        env.ledger().set_sequence_number(100);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let child = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        // Grant parent permission with 1000 ledger TTL
+        client.grant(&owner, &delegate, &1_000, &200, &merchants, &1_000);
+
+        // Grant child permission with 5000 ledger TTL (longer than parent)
+        client.grant_child(&owner, &delegate, &child, &500, &100, &merchants, &5_000);
+
+        // Verify child's stored expiry is longer than parent's
+        let parent_record = client.get_permission(&owner, &delegate);
+        let child_record = client.get_permission(&delegate, &child);
+        assert!(child_record.expires_at_ledger > parent_record.expires_at_ledger);
+
+        // Advance ledger so parent expires but child's stored expiry hasn't
+        let parent_expiry = parent_record.expires_at_ledger;
+        env.ledger().set_sequence_number(parent_expiry + 1);
+
+        // Child's effective expiry should be parent's expiry (inherited)
+        let child_receipt = client.get_receipt(&delegate, &child);
+        assert!(!child_receipt.active, "child should be inactive after parent expires");
+        assert_eq!(
+            child_receipt.expires_at_ledger, parent_expiry,
+            "child receipt should show inherited expiry"
+        );
+
+        // Verify is_active also shows child as inactive
+        let child_active = client.is_active(&delegate, &child);
+        assert!(!child_active, "is_active should return false for child after parent expires");
+
+        // Verify get_delegate_status shows child as expired
+        let child_status = client.get_delegate_status(&delegate, &child);
+        assert!(!child_status.active);
+        assert_eq!(child_status.reason.to_string(), "expired");
+
+        // Verify sweep_expired can transition the child to Expired
+        let swept = client
+            .try_sweep_expired(&delegate, &child, &owner)
+            .unwrap();
+        assert!(swept, "sweep_expired should transition child");
     }
 }
