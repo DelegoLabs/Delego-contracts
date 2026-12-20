@@ -56,7 +56,8 @@ fn test_flag_review_success() {
     let (env, client, _admin, merchant, reviewer, reporter) = setup_env();
 
     let review_id = 100u64;
-    record_review(&env, &client, &reviewer, &merchant, review_id, 4);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars), 80 = 4.0 stars
+    record_review(&env, &client, &reviewer, &merchant, review_id, 80);
 
     let bond = 100_000_000i128; // 10 USDC
     let flagged = client.flag_review(&reporter, &review_id, &bond);
@@ -81,7 +82,8 @@ fn test_flag_review_insufficient_bond() {
     let (env, client, _admin, merchant, reviewer, reporter) = setup_env();
 
     let review_id = 101u64;
-    record_review(&env, &client, &reviewer, &merchant, review_id, 5);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars), 100 = 5.0 stars
+    record_review(&env, &client, &reviewer, &merchant, review_id, 100);
 
     let insufficient_bond = 50_000_000i128; // Less than MIN_FLAG_BOND
     let result = client.try_flag_review(&reporter, &review_id, &insufficient_bond);
@@ -103,7 +105,8 @@ fn test_flag_review_already_flagged_by_same_reporter() {
     let (env, client, _admin, merchant, reviewer, reporter) = setup_env();
 
     let review_id = 102u64;
-    record_review(&env, &client, &reviewer, &merchant, review_id, 3);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars), 60 = 3.0 stars
+    record_review(&env, &client, &reviewer, &merchant, review_id, 60);
 
     let bond = 100_000_000i128;
     client.flag_review(&reporter, &review_id, &bond);
@@ -118,7 +121,8 @@ fn test_resolve_review_flag_upheld_removes_review_and_rewards_reporter() {
     let (env, client, admin, merchant, reviewer, reporter) = setup_env();
 
     let review_id = 103u64;
-    record_review(&env, &client, &reviewer, &merchant, review_id, 1);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars), 20 = 1.0 star
+    record_review(&env, &client, &reviewer, &merchant, review_id, 20);
 
     let bond = 100_000_000i128;
     client.flag_review(&reporter, &review_id, &bond);
@@ -153,7 +157,8 @@ fn test_resolve_review_flag_frivolous_slashes_bond_and_keeps_review() {
     let (env, client, admin, merchant, reviewer, reporter) = setup_env();
 
     let review_id = 104u64;
-    record_review(&env, &client, &reviewer, &merchant, review_id, 5);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars), 100 = 5.0 stars
+    record_review(&env, &client, &reviewer, &merchant, review_id, 100);
 
     let bond = 100_000_000i128;
     client.flag_review(&reporter, &review_id, &bond);
@@ -184,7 +189,8 @@ fn test_resolve_review_flag_unauthorized() {
     let (env, client, _admin, merchant, reviewer, reporter) = setup_env();
 
     let review_id = 105u64;
-    record_review(&env, &client, &reviewer, &merchant, review_id, 5);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars), 100 = 5.0 stars
+    record_review(&env, &client, &reviewer, &merchant, review_id, 100);
 
     let bond = 100_000_000i128;
     client.flag_review(&reporter, &review_id, &bond);
@@ -199,7 +205,8 @@ fn test_resolve_review_flag_already_resolved() {
     let (env, client, admin, merchant, reviewer, reporter) = setup_env();
 
     let review_id = 106u64;
-    record_review(&env, &client, &reviewer, &merchant, review_id, 5);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars), 100 = 5.0 stars
+    record_review(&env, &client, &reviewer, &merchant, review_id, 100);
 
     let bond = 100_000_000i128;
     client.flag_review(&reporter, &review_id, &bond);
@@ -224,7 +231,8 @@ fn test_flag_reporting_via_trait() {
     let (env, client, admin, merchant, reviewer, reporter) = setup_env();
 
     let review_id = 107u64;
-    record_review(&env, &client, &reviewer, &merchant, review_id, 2);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars), 40 = 2.0 stars
+    record_review(&env, &client, &reviewer, &merchant, review_id, 40);
 
     let bond = 100_000_000i128;
     let flagged = client.flag_review(&reporter, &review_id, &bond);

@@ -1569,9 +1569,8 @@ impl ReputationContract {
         rating: u32,
     ) -> Result<(), ReputationError> {
         rater.require_auth();
-        if rating as i128 > BPS_SCALE {
-            return Err(ReputationError::InvalidRating);
-        }
+        // Use standardized rating validation (20..=100) instead of BPS_SCALE check
+        validate_rating(rating)?;
         if Self::is_frozen(env.clone(), entity.clone()) {
             return Err(ReputationError::EntityFrozen);
         }
@@ -1659,9 +1658,8 @@ impl ReputationContract {
     ) -> Result<(), ReputationError> {
         rater.require_auth();
 
-        if rating as i128 > BPS_SCALE {
-            return Err(ReputationError::InvalidRating);
-        }
+        // Use standardized rating validation (20..=100) instead of BPS_SCALE check
+        validate_rating(rating)?;
         if rater == entity {
             return Err(ReputationError::InvalidParam);
         }
@@ -4220,9 +4218,8 @@ impl ReputationContract {
         verified_purchase: bool,
     ) -> Result<(), ReputationError> {
         reviewer.require_auth();
-        if rating < MIN_RATING || rating > MAX_RATING {
-            return Err(ReputationError::InvalidRating);
-        }
+        // Use the standardized rating validation (20..=100) instead of 1..=5
+        validate_rating(rating)?;
         Self::store_review_commitment(
             &env,
             reviewer,

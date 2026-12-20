@@ -939,10 +939,11 @@ fn test_rate_entity_happy_path() {
         &1000i128,
         &TransactionOutcome::Released,
     );
-    client.rate_entity(&counterparty, &1u64, &entity, &9000u32);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars), 90 = 4.5 stars
+    client.rate_entity(&counterparty, &1u64, &entity, &90u32);
 
     let breakdown = client.get_reputation_breakdown(&entity, &0u32, &10u32);
-    assert_eq!(breakdown.get(0).unwrap().rating, Some(9000u32));
+    assert_eq!(breakdown.get(0).unwrap().rating, Some(90u32));
 }
 
 #[test]
@@ -967,15 +968,17 @@ fn test_rate_entity_updates_avg_rating() {
 
     // Only two of the five are rated; avg_rating must reflect only those,
     // not all five recorded transactions.
-    client.rate_entity(&counterparty, &0u64, &entity, &8000u32);
+    // Use standardized rating scale: 20-100 (1.0-5.0 stars)
+    // 80 = 4.0 stars, 100 = 5.0 stars, average = 90
+    client.rate_entity(&counterparty, &0u64, &entity, &80u32);
     env.ledger()
         .with_mut(|l| l.sequence_number += crate::REVIEW_COOLDOWN_LEDGERS);
-    client.rate_entity(&counterparty, &1u64, &entity, &10_000u32);
+    client.rate_entity(&counterparty, &1u64, &entity, &100u32);
 
     let rep = client.get_reputation(&entity);
     // All five records are equally fresh (same recorded_at), so the two
-    // ratings carry equal weight: (8000 + 10000) / 2.
-    assert_eq!(rep.avg_rating, 9000);
+    // ratings carry equal weight: (80 + 100) / 2 = 90.
+    assert_eq!(rep.avg_rating, 90);
 }
 
 #[test]
@@ -993,9 +996,10 @@ fn test_rate_entity_duplicate_rejected() {
         &1000i128,
         &TransactionOutcome::Released,
     );
-    client.rate_entity(&counterparty, &1u64, &entity, &9000u32);
+    // Use standardized rating scale: 20-100
+    client.rate_entity(&counterparty, &1u64, &entity, &90u32);
 
-    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &8000u32);
+    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &80u32);
     assert_eq!(res, Err(Ok(ReputationError::DuplicateRating)));
 }
 
@@ -1015,8 +1019,9 @@ fn test_rate_entity_invalid_rating_rejected() {
         &TransactionOutcome::Released,
     );
 
-    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &10_001u32);
-    assert_eq!(res, Err(Ok(ReputationError::InvalidRating)));
+    // Test rating above max (100) - should return InvalidRatingValue
+    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &101u32);
+    assert_eq!(res, Err(Ok(ReputationError::InvalidRatingValue)));
 }
 
 #[test]
@@ -1036,7 +1041,8 @@ fn test_rate_entity_wrong_rater_rejected() {
         &TransactionOutcome::Released,
     );
 
-    let res = client.try_rate_entity(&stranger, &1u64, &entity, &9000u32);
+    // Use standardized rating scale: 20-100
+    let res = client.try_rate_entity(&stranger, &1u64, &entity, &90u32);
     assert_eq!(res, Err(Ok(ReputationError::Unauthorized)));
 }
 
@@ -1047,7 +1053,8 @@ fn test_rate_entity_missing_escrow_rejected() {
     let entity = Address::generate(&env);
     let counterparty = Address::generate(&env);
 
-    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &9000u32);
+    // Use standardized rating scale: 20-100
+    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &90u32);
     assert_eq!(res, Err(Ok(ReputationError::EntityNotFound)));
 }
 
@@ -1067,7 +1074,8 @@ fn test_rate_entity_rejects_disputed_outcome() {
         &TransactionOutcome::Disputed,
     );
 
-    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &9000u32);
+    // Use standardized rating scale: 20-100
+    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &90u32);
     assert_eq!(res, Err(Ok(ReputationError::InvalidParam)));
 }
 
@@ -1088,7 +1096,8 @@ fn test_rate_entity_rejects_frozen_entity() {
     );
     client.freeze_entity(&admin, &entity);
 
-    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &9000u32);
+    // Use standardized rating scale: 20-100
+    let res = client.try_rate_entity(&counterparty, &1u64, &entity, &90u32);
     assert_eq!(res, Err(Ok(ReputationError::EntityFrozen)));
 }
 
@@ -1523,7 +1532,8 @@ fn test_event_namespace_consistency() {
         &1000i128,
         &TransactionOutcome::Released,
     );
-    client.rate_entity(&counterparty, &1u64, &entity, &9000u32);
+    // Use standardized rating scale: 20-100
+    client.rate_entity(&counterparty, &1u64, &entity, &90u32);
     client.flag_entity(&admin, &entity, &symbol_short!("fraud"), &None);
     client.freeze_entity(&admin, &entity);
     client.unfreeze_entity(&admin, &entity);
@@ -3286,15 +3296,16 @@ fn test_review_cooldown_blocks_rapid_reviews_between_same_pair() {
     record_released(&client, &admin, 1, &seller, &buyer);
     record_released(&client, &admin, 2, &seller, &buyer);
 
-    client.rate_entity(&buyer, &1u64, &seller, &9000u32);
+    // Use standardized rating scale: 20-100
+    client.rate_entity(&buyer, &1u64, &seller, &90u32);
 
     // Immediately, and one ledger before the window closes: both blocked.
-    let res = client.try_rate_entity(&buyer, &2u64, &seller, &9000u32);
+    let res = client.try_rate_entity(&buyer, &2u64, &seller, &90u32);
     assert_eq!(res, Err(Ok(ReputationError::ReviewCooldownActive)));
 
     env.ledger()
         .with_mut(|l| l.sequence_number += crate::REVIEW_COOLDOWN_LEDGERS - 1);
-    let res = client.try_rate_entity(&buyer, &2u64, &seller, &9000u32);
+    let res = client.try_rate_entity(&buyer, &2u64, &seller, &90u32);
     assert_eq!(res, Err(Ok(ReputationError::ReviewCooldownActive)));
 }
 
@@ -3308,11 +3319,12 @@ fn test_review_after_cooldown_window_succeeds() {
     record_released(&client, &admin, 1, &seller, &buyer);
     record_released(&client, &admin, 2, &seller, &buyer);
 
-    client.rate_entity(&buyer, &1u64, &seller, &9000u32);
+    // Use standardized rating scale: 20-100
+    client.rate_entity(&buyer, &1u64, &seller, &90u32);
 
     env.ledger()
         .with_mut(|l| l.sequence_number += crate::REVIEW_COOLDOWN_LEDGERS);
-    client.rate_entity(&buyer, &2u64, &seller, &8000u32);
+    client.rate_entity(&buyer, &2u64, &seller, &80u32);
 }
 
 #[test]
@@ -3328,11 +3340,12 @@ fn test_review_cooldown_is_scoped_to_the_buyer_seller_pair() {
     record_released(&client, &admin, 2, &other_seller, &buyer);
     record_released(&client, &admin, 3, &seller, &other_buyer);
 
-    client.rate_entity(&buyer, &1u64, &seller, &9000u32);
+    // Use standardized rating scale: 20-100
+    client.rate_entity(&buyer, &1u64, &seller, &90u32);
 
     // Same buyer, different seller; same seller, different buyer: unaffected.
-    client.rate_entity(&buyer, &2u64, &other_seller, &9000u32);
-    client.rate_entity(&other_buyer, &3u64, &seller, &9000u32);
+    client.rate_entity(&buyer, &2u64, &other_seller, &90u32);
+    client.rate_entity(&other_buyer, &3u64, &seller, &90u32);
 }
 
 // --- Review commitment storage typing (issue #725) ---
