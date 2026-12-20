@@ -362,6 +362,27 @@ pub fn set_escrowed_bond(env: &Env, merchant: &Address, amount: i128) {
     );
 }
 
+/// Returns the total appeal bonds currently escrowed across all merchants, in stroops.
+/// Used to validate bond token swaps without trusting raw token balance.
+pub fn load_total_escrowed_bonds(env: &Env) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::TotalEscrowedAppealBonds)
+        .unwrap_or(0)
+}
+
+/// Sets the total appeal bonds escrowed, in stroops.
+pub fn set_total_escrowed_bonds(env: &Env, total: i128) {
+    env.storage()
+        .persistent()
+        .set(&DataKey::TotalEscrowedAppealBonds, &total);
+    env.storage().persistent().extend_ttl(
+        &DataKey::TotalEscrowedAppealBonds,
+        crate::PERSISTENT_BUMP_THRESHOLD,
+        crate::PERSISTENT_BUMP_AMOUNT,
+    );
+}
+
 /// Returns the bond forfeited to `charity` so far, in stroops.
 pub fn charity_balance(env: &Env, charity: &Address) -> i128 {
     env.storage()
@@ -373,7 +394,8 @@ pub fn charity_balance(env: &Env, charity: &Address) -> i128 {
 /// Credits `amount` stroops to the charity balance of `charity`.
 pub fn credit_charity(env: &Env, charity: &Address, amount: i128) {
     let key = DataKey::AppealCharityBalance(charity.clone());
-    let balance = charity_balance(env, charity) + amount;
+    let current_balance = charity_balance(env, charity);
+    let balance = current_balance.checked_add(amount).unwrap_or(current_balance);
     env.storage().persistent().set(&key, &balance);
     env.storage().persistent().extend_ttl(
         &key,
