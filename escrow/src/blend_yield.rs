@@ -128,6 +128,36 @@ pub fn stranded_principal(env: &Env, pool: &Address) -> i128 {
     principal.unwrap_or(0)
 }
 
+/// Re-attach a previously detached `pool` (issue #842). The caller is
+/// responsible for authorization. Returns `false` when the pool was not
+/// detached.
+pub fn reattach_pool(env: &Env, pool: &Address) -> bool {
+    let key = Key::DetachedPool(pool.clone());
+    if !env.storage().persistent().has(&key) {
+        return false;
+    }
+    env.storage().persistent().remove(&key);
+    true
+}
+
+/// Decrement the stranded principal of `pool` by `amount` recovered funds
+/// (issue #842). Returns the remaining stranded principal, or `None` when
+/// `amount` exceeds what is currently stranded.
+pub fn reconcile_stranded(env: &Env, pool: &Address, amount: i128) -> Option<i128> {
+    let key = Key::StrandedPrincipal(pool.clone());
+    let remaining = stranded_principal(env, pool).checked_sub(amount)?;
+    if remaining < 0 {
+        return None;
+    }
+    if remaining == 0 {
+        env.storage().persistent().remove(&key);
+    } else {
+        env.storage().persistent().set(&key, &remaining);
+        bump(env, &key);
+    }
+    Some(remaining)
+}
+
 /// Called only after the parent escrow verifies Created status and both auths.
 pub fn configure(env: &Env, id: u64, value: YieldBearingEscrowConfig) {
     if value.lending_pool_contract != value.b_token_address
