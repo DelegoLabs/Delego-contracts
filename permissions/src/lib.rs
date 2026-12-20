@@ -2382,6 +2382,9 @@ impl PermissionsContract {
     ///   if the parent isn't currently active.
     /// - [`PermissionError::ExceedsParentLimit`] if the requested child
     ///   limits exceed what the parent can back.
+    /// - [`PermissionError::AlreadyGranted`] if a live permission or
+    ///   ephemeral session already exists for `(parent_delegate,
+    ///   child_delegate)`.
     pub fn grant_child(
         env: Env,
         parent_owner: Address,
@@ -2434,7 +2437,8 @@ impl PermissionsContract {
         if parent_record.status != PermissionStatus::Active {
             return Err(PermissionError::PermissionPaused);
         }
-        if env.ledger().sequence() >= parent_record.expires_at_ledger {
+        let parent_expiry = Self::effective_expiry(&env, &parent_record);
+        if env.ledger().sequence() >= parent_expiry {
             return Err(PermissionError::Expired);
         }
 
@@ -2454,7 +2458,22 @@ impl PermissionsContract {
         }
 
         let requested_expiry = Self::grant_expiry_ledger(&env, ttl_ledgers)?;
-        let expires_at_ledger = requested_expiry.min(parent_record.expires_at_ledger);
+        let expires_at_ledger = requested_expiry.min(parent_expiry);
+
+        // Reject overwriting a live child grant or colliding with an
+        // ephemeral session under the same (owner, delegate) pair.
+        let child_key = DataKey::Permission(parent_delegate.clone(), child_delegate.clone());
+        if env.storage().persistent().has(&child_key)
+            || env
+                .storage()
+                .temporary()
+                .has(&DataKey::EphemeralSession(
+                    parent_delegate.clone(),
+                    child_delegate.clone(),
+                ))
+        {
+            return Err(PermissionError::AlreadyGranted);
+        }
 
         let record = PermissionRecord {
             owner: parent_delegate.clone(),
@@ -2474,15 +2493,34 @@ impl PermissionsContract {
             parent_delegate: Some(parent_delegate.clone()),
         };
 
-        let child_key = DataKey::Permission(parent_delegate.clone(), child_delegate.clone());
         env.storage().persistent().set(&child_key, &record);
+        extend_persistent_ttl_if_needed(&env, &child_key);
+
+        let epoch_key =
+            DataKey::ExecutionEpoch(parent_delegate.clone(), child_delegate.clone());
         env.storage().persistent().set(
-            &DataKey::ExecutionEpoch(parent_delegate.clone(), child_delegate.clone()),
+            &epoch_key,
             &EpochConfig {
                 current_epoch: 0,
                 epoch_started_ledger: env.ledger().sequence(),
             },
         );
+        extend_persistent_ttl_if_needed(&env, &epoch_key);
+
+        // Index the child under the parent's UserPermissions so
+        // `get_permissions_by_owner(parent_delegate)` surfaces it.
+        let user_perms_key = DataKey::UserPermissions(parent_delegate.clone());
+        let mut child_delegates: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&user_perms_key)
+            .unwrap_or(Vec::new(&env));
+        if !child_delegates.contains(&child_delegate) {
+            child_delegates.push_back(child_delegate.clone());
+            env.storage().persistent().set(&user_perms_key, &child_delegates);
+            extend_persistent_ttl_if_needed(&env, &user_perms_key);
+        }
+
         Self::add_to_address_index(
             &env,
             &DataKey::DelegatePermissions(child_delegate.clone()),
@@ -2491,14 +2529,17 @@ impl PermissionsContract {
         // Record the child's hierarchy metadata so descendants can compute
         // their own depth without re-walking the whole parent chain.
         let root_owner = Self::hierarchy_root_owner(&env, &parent_owner, &parent_delegate);
+        let hierarchy_key =
+            DataKey::Hierarchy(parent_delegate.clone(), child_delegate.clone());
         env.storage().persistent().set(
-            &DataKey::Hierarchy(parent_delegate.clone(), child_delegate.clone()),
+            &hierarchy_key,
             &HierarchyMetadata {
                 root_owner,
                 parent_permission_id: None,
                 depth_level: child_depth,
             },
         );
+        extend_persistent_ttl_if_needed(&env, &hierarchy_key);
 
         let children_key = DataKey::Children(parent_owner, parent_delegate.clone());
         let mut children: Vec<Address> = env
@@ -2509,6 +2550,7 @@ impl PermissionsContract {
         if !children.contains(&child_delegate) {
             children.push_back(child_delegate.clone());
             env.storage().persistent().set(&children_key, &children);
+            extend_persistent_ttl_if_needed(&env, &children_key);
         }
 
         env.events().publish(
@@ -6570,13 +6612,27 @@ impl PermissionsContract {
             return Err(PermissionError::InactivityThresholdNotSet);
         }
 
-        let inactive_since = record.created_at + threshold;
+        let inactive_since = record.created_at.saturating_add(threshold);
         if env.ledger().timestamp() < inactive_since {
             return Ok(false);
         }
 
         record.status = PermissionStatus::Revoked;
         env.storage().persistent().set(&key, &record);
+        extend_persistent_ttl_if_needed(&env, &key);
+
+        let user_perms_key = DataKey::UserPermissions(owner.clone());
+        let mut delegates: Vec<Address> = env
+            .storage()
+            .persistent()
+            .get(&user_perms_key)
+            .unwrap_or(Vec::new(&env));
+        if let Some(index) = delegates.first_index_of(&delegate) {
+            delegates.remove(index);
+            env.storage().persistent().set(&user_perms_key, &delegates);
+            extend_persistent_ttl_if_needed(&env, &user_perms_key);
+        }
+
         Self::remove_from_address_index(
             &env,
             &DataKey::DelegatePermissions(delegate.clone()),
@@ -6587,12 +6643,20 @@ impl PermissionsContract {
             .remove(&DataKey::PendingDecrement(owner.clone(), delegate.clone()));
 
         env.events().publish(
-            (symbol_short!("perm"), symbol_short!("autorevk")),
+            (
+                symbol_short!("perm"),
+                symbol_short!("autorevk"),
+                delegate.clone(),
+            ),
             PermissionRevokedEvent {
                 owner: owner.clone(),
                 delegate: delegate.clone(),
             },
         );
+
+        // Cascade: auto-revoking a permission also revokes every child
+        // permission granted under it, matching `revoke` (issue #332).
+        Self::revoke_children(&env, &owner, &delegate);
 
         Self::append_audit_log(&env, &owner, &delegate, caller, symbol_short!("autorevk"));
 
@@ -6807,10 +6871,24 @@ impl PermissionsContract {
             if let Some(mut record) = env.storage().persistent().get::<_, PermissionRecord>(&key) {
                 if record.status == PermissionStatus::Active
                     && record.spent == 0
-                    && current_time >= record.created_at + threshold
+                    && current_time >= record.created_at.saturating_add(threshold)
                 {
                     record.status = PermissionStatus::Revoked;
                     env.storage().persistent().set(&key, &record);
+                    extend_persistent_ttl_if_needed(&env, &key);
+
+                    let user_perms_key = DataKey::UserPermissions(owner.clone());
+                    let mut delegates: Vec<Address> = env
+                        .storage()
+                        .persistent()
+                        .get(&user_perms_key)
+                        .unwrap_or(Vec::new(&env));
+                    if let Some(index) = delegates.first_index_of(&delegate) {
+                        delegates.remove(index);
+                        env.storage().persistent().set(&user_perms_key, &delegates);
+                        extend_persistent_ttl_if_needed(&env, &user_perms_key);
+                    }
+
                     Self::remove_from_address_index(
                         &env,
                         &DataKey::DelegatePermissions(delegate.clone()),
@@ -6831,6 +6909,10 @@ impl PermissionsContract {
                             delegate: delegate.clone(),
                         },
                     );
+
+                    // Cascade: auto-revoking a permission also revokes every
+                    // child permission granted under it (issue #332).
+                    Self::revoke_children(&env, &owner, &delegate);
 
                     Self::append_audit_log(
                         &env,
