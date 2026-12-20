@@ -905,6 +905,14 @@ pub struct ReserveOrderSettledEvent {
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceStakeUpdatedEvent {
+    pub merchant: Address,
+    pub previous_stake: i128,
+    pub new_stake: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommissionTier {
     pub min_settled_volume: i128,
     pub commission_rate_bps: u32,
@@ -2985,8 +2993,7 @@ impl MarketplaceContract {
 
     /// Sets the staked platform governance token amount for a merchant address.
     ///
-    /// Callable by the platform admin or the merchant address itself to record
-    /// governance stake used for commission fee discounts.
+    /// Callable by the platform admin only to record governance stake used for commission fee discounts.
     pub fn set_governance_stake(
         env: Env,
         caller: Address,
@@ -2996,20 +3003,40 @@ impl MarketplaceContract {
         caller.require_auth();
 
         let admin = Self::get_admin(env.clone())?;
-        if caller != admin && caller != merchant {
+        if caller != admin {
             return Err(MarketplaceError::Unauthorized);
         }
         if stake < 0 {
             return Err(MarketplaceError::InvalidParam);
         }
 
-        let key = DataKey::GovernanceStake(merchant);
+        let key = DataKey::GovernanceStake(merchant.clone());
+        
+        // Get previous stake for event
+        let previous_stake: i128 = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(0);
+        
         env.storage().persistent().set(&key, &stake);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+        
+        // Emit event
+        let event = GovernanceStakeUpdatedEvent {
+            merchant: merchant.clone(),
+            previous_stake,
+            new_stake: stake,
+        };
+        env.events().publish(
+            (symbol_short!("market"), symbol_short!("stake_set"), merchant),
+            event,
+        );
+        
         Ok(())
     }
 
