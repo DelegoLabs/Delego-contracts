@@ -77,14 +77,18 @@ fn sign_relayed_spend_raw_xdr(
 }
 
 /// Sign a `ChannelRelayedSpendMessage` with the given key, returning the
-/// raw 64-byte ed25519 signature over the message's canonical XDR encoding —
-/// the exact bytes `execute_spend_via_channel` re-derives and verifies.
+/// raw 64-byte ed25519 signature over the versioned, domain-separated
+/// payload from `channel_spend_signing_payload` — the exact bytes
+/// `execute_spend_via_channel` re-derives and verifies (#848).
 fn sign_channel_spend(
     env: &Env,
+    contract_id: &Address,
     signing_key: &SigningKey,
     message: ChannelRelayedSpendMessage,
 ) -> BytesN<64> {
-    let message_bytes = message.to_xdr(env);
+    let message_bytes = env.as_contract(contract_id, || {
+        crate::channel_spend_signing_payload(env, &message)
+    });
     let len = message_bytes.len() as usize;
     let mut buf = [0u8; 512];
     message_bytes.copy_into_slice(&mut buf[..len]);
@@ -2764,7 +2768,7 @@ fn test_execute_spend_via_channel_parallel_channels() {
             expiration_ledger,
             epoch: 0,
         };
-        let signature = sign_channel_spend(&t.env, &signing_key, message);
+        let signature = sign_channel_spend(&t.env, &t.permissions_contract_id, &signing_key, message);
         let channel_sig = ChannelSpendSignature {
             channel_id,
             nonce: 0,
@@ -2822,7 +2826,7 @@ fn test_execute_spend_via_channel_rejects_replayed_nonce() {
         expiration_ledger,
         epoch: 0,
     };
-    let signature = sign_channel_spend(&t.env, &signing_key, message);
+    let signature = sign_channel_spend(&t.env, &t.permissions_contract_id, &signing_key, message);
     let channel_sig = ChannelSpendSignature {
         channel_id: 5,
         nonce: 0,
@@ -2889,7 +2893,7 @@ fn test_execute_spend_via_channel_independent_lanes() {
         expiration_ledger,
         epoch: 0,
     };
-    let sig0 = sign_channel_spend(&t.env, &signing_key, msg0);
+    let sig0 = sign_channel_spend(&t.env, &t.permissions_contract_id, &signing_key, msg0);
     client.execute_spend_via_channel(
         &relayer,
         &t.buyer,
@@ -2916,7 +2920,7 @@ fn test_execute_spend_via_channel_independent_lanes() {
         expiration_ledger,
         epoch: 0,
     };
-    let sig1 = sign_channel_spend(&t.env, &signing_key, msg1);
+    let sig1 = sign_channel_spend(&t.env, &t.permissions_contract_id, &signing_key, msg1);
     client.execute_spend_via_channel(
         &relayer,
         &t.buyer,
@@ -2947,7 +2951,7 @@ fn test_execute_spend_via_channel_independent_lanes() {
         expiration_ledger,
         epoch: 0,
     };
-    let sig0b = sign_channel_spend(&t.env, &signing_key, msg0b);
+    let sig0b = sign_channel_spend(&t.env, &t.permissions_contract_id, &signing_key, msg0b);
     client.execute_spend_via_channel(
         &relayer,
         &t.buyer,
@@ -2966,4 +2970,228 @@ fn test_execute_spend_via_channel_independent_lanes() {
     // Channel 0 nonce now 2, channel 1 still 1
     assert_eq!(client.get_channel_nonce(&t.buyer, &t.agent, &0), 2);
     assert_eq!(client.get_channel_nonce(&t.buyer, &t.agent, &1), 1);
+}
+
+/// #846: pausing a parent permission immediately blocks spends by its
+/// child sub-delegation; resuming the parent unblocks them.
+#[test]
+fn test_paused_parent_blocks_child_spend() {
+    let t = TestEnv::setup();
+    let client = PermissionsContractClient::new(&t.env, &t.permissions_contract_id);
+    let child = Address::generate(&t.env);
+
+    let mut merchants = Vec::<Address>::new(&t.env);
+    merchants.push_back(t.seller.clone());
+    client.grant(&t.buyer, &t.agent, &200i128, &100i128, &merchants, &3600u32);
+    client.grant_child(
+        &t.buyer, &t.agent, &child, &100i128, &100i128, &merchants, &3600u32,
+    );
+
+    client.pause(&t.buyer, &t.agent);
+    assert_eq!(
+        client.try_can_spend(&t.agent, &child, &10, &t.seller),
+        Err(Ok(PermissionError::PermissionPaused))
+    );
+    assert_eq!(
+        client.try_execute_spend(&t.agent, &child, &10, &t.seller),
+        Err(Ok(PermissionError::PermissionPaused))
+    );
+
+    client.resume(&t.buyer, &t.agent);
+    client.execute_spend(&t.agent, &child, &10, &t.seller);
+    assert_eq!(client.get_remaining_allowance(&t.buyer, &t.agent), 190);
+}
+
+/// #846: an ancestor whose stored status is `Expired` blocks child spends.
+#[test]
+fn test_expired_parent_blocks_child_spend() {
+    let t = TestEnv::setup();
+    let client = PermissionsContractClient::new(&t.env, &t.permissions_contract_id);
+    let child = Address::generate(&t.env);
+
+    let mut merchants = Vec::<Address>::new(&t.env);
+    merchants.push_back(t.seller.clone());
+    client.grant(&t.buyer, &t.agent, &200i128, &100i128, &merchants, &3600u32);
+    client.grant_child(
+        &t.buyer, &t.agent, &child, &100i128, &100i128, &merchants, &3600u32,
+    );
+
+    t.env.ledger().with_mut(|l| l.sequence_number += 3600);
+    assert_eq!(
+        client.try_can_spend(&t.agent, &child, &10, &t.seller),
+        Err(Ok(PermissionError::Expired))
+    );
+}
+
+/// #847: `resume` must not resurrect a revoked permission.
+#[test]
+fn test_resume_rejects_revoked_permission() {
+    let t = TestEnv::setup();
+    let client = PermissionsContractClient::new(&t.env, &t.permissions_contract_id);
+    let merchants = Vec::<Address>::new(&t.env);
+    client.grant(&t.buyer, &t.agent, &200i128, &100i128, &merchants, &3600u32);
+
+    client.revoke(&t.buyer, &t.agent);
+    assert_eq!(
+        client.try_resume(&t.buyer, &t.agent),
+        Err(Ok(PermissionError::Unauthorized))
+    );
+    assert_eq!(
+        client.get_permission(&t.buyer, &t.agent).status,
+        PermissionStatus::Revoked
+    );
+}
+
+/// #847: `resume` must not resurrect a permission swept to `Expired`.
+#[test]
+fn test_resume_rejects_expired_status() {
+    let t = TestEnv::setup();
+    let client = PermissionsContractClient::new(&t.env, &t.permissions_contract_id);
+    let merchants = Vec::<Address>::new(&t.env);
+    client.grant(&t.buyer, &t.agent, &200i128, &100i128, &merchants, &3600u32);
+
+    t.env.ledger().with_mut(|l| l.sequence_number += 3600);
+    assert!(client.sweep_expired(&t.buyer, &t.agent, &t.admin));
+    assert_eq!(
+        client.try_resume(&t.buyer, &t.agent),
+        Err(Ok(PermissionError::Expired))
+    );
+}
+
+/// #847: a paused permission that has since naturally expired cannot be
+/// resumed.
+#[test]
+fn test_resume_rejects_naturally_expired_paused_permission() {
+    let t = TestEnv::setup();
+    let client = PermissionsContractClient::new(&t.env, &t.permissions_contract_id);
+    let merchants = Vec::<Address>::new(&t.env);
+    client.grant(&t.buyer, &t.agent, &200i128, &100i128, &merchants, &3600u32);
+
+    client.pause(&t.buyer, &t.agent);
+    t.env.ledger().with_mut(|l| l.sequence_number += 3600);
+    assert_eq!(
+        client.try_resume(&t.buyer, &t.agent),
+        Err(Ok(PermissionError::Expired))
+    );
+    assert_eq!(
+        client.get_permission(&t.buyer, &t.agent).status,
+        PermissionStatus::Paused
+    );
+}
+
+/// #848: a channel signature over the bare message XDR (no versioned domain
+/// separator) must be rejected.
+#[test]
+fn test_execute_spend_via_channel_rejects_bare_xdr_signature() {
+    let t = TestEnv::setup();
+    let client = PermissionsContractClient::new(&t.env, &t.permissions_contract_id);
+    let relayer = Address::generate(&t.env);
+
+    let mut merchants = Vec::<Address>::new(&t.env);
+    merchants.push_back(t.seller.clone());
+    client.grant(&t.buyer, &t.agent, &1000, &100, &merchants, &3600u32);
+
+    let (signing_key, public_key) = test_keypair(&t.env, 91);
+    client.set_relayer_key(&t.agent, &public_key);
+
+    let expiration_ledger = t.env.ledger().sequence() + 100;
+    let message = ChannelRelayedSpendMessage {
+        owner: t.buyer.clone(),
+        delegate: t.agent.clone(),
+        merchant: t.seller.clone(),
+        amount: 20,
+        channel_id: 1,
+        nonce: 0,
+        expiration_ledger,
+        epoch: 0,
+    };
+    let bare = message.clone().to_xdr(&t.env);
+    let len = bare.len() as usize;
+    let mut buf = [0u8; 512];
+    bare.copy_into_slice(&mut buf[..len]);
+    let raw_sig = BytesN::from_array(&t.env, &signing_key.sign(&buf[..len]).to_bytes());
+
+    let result = client.try_execute_spend_via_channel(
+        &relayer,
+        &t.buyer,
+        &t.agent,
+        &20,
+        &t.seller,
+        &ChannelSpendSignature {
+            channel_id: 1,
+            nonce: 0,
+            signature: raw_sig,
+        },
+        &expiration_ledger,
+        &0u32,
+    );
+    assert!(matches!(result, Err(Err(_))), "bare XDR signature must fail");
+    assert_eq!(client.get_channel_nonce(&t.buyer, &t.agent, &1), 0);
+    assert_eq!(client.get_remaining_allowance(&t.buyer, &t.agent), 1000);
+
+    let good = sign_channel_spend(&t.env, &t.permissions_contract_id, &signing_key, message);
+    client.execute_spend_via_channel(
+        &relayer,
+        &t.buyer,
+        &t.agent,
+        &20,
+        &t.seller,
+        &ChannelSpendSignature {
+            channel_id: 1,
+            nonce: 0,
+            signature: good,
+        },
+        &expiration_ledger,
+        &0u32,
+    );
+    assert_eq!(client.get_remaining_allowance(&t.buyer, &t.agent), 980);
+}
+
+/// #848: a channel signature bound to a different deployment's domain
+/// separator must be rejected.
+#[test]
+fn test_execute_spend_via_channel_rejects_cross_contract_signature() {
+    let t = TestEnv::setup();
+    let client = PermissionsContractClient::new(&t.env, &t.permissions_contract_id);
+    let other_contract = t.env.register(PermissionsContract, ());
+    let relayer = Address::generate(&t.env);
+
+    let mut merchants = Vec::<Address>::new(&t.env);
+    merchants.push_back(t.seller.clone());
+    client.grant(&t.buyer, &t.agent, &1000, &100, &merchants, &3600u32);
+
+    let (signing_key, public_key) = test_keypair(&t.env, 92);
+    client.set_relayer_key(&t.agent, &public_key);
+
+    let expiration_ledger = t.env.ledger().sequence() + 100;
+    let message = ChannelRelayedSpendMessage {
+        owner: t.buyer.clone(),
+        delegate: t.agent.clone(),
+        merchant: t.seller.clone(),
+        amount: 20,
+        channel_id: 2,
+        nonce: 0,
+        expiration_ledger,
+        epoch: 0,
+    };
+    let foreign_sig = sign_channel_spend(&t.env, &other_contract, &signing_key, message);
+    let result = client.try_execute_spend_via_channel(
+        &relayer,
+        &t.buyer,
+        &t.agent,
+        &20,
+        &t.seller,
+        &ChannelSpendSignature {
+            channel_id: 2,
+            nonce: 0,
+            signature: foreign_sig,
+        },
+        &expiration_ledger,
+        &0u32,
+    );
+    assert!(
+        matches!(result, Err(Err(_))),
+        "signature bound to another deployment must fail"
+    );
+    assert_eq!(client.get_channel_nonce(&t.buyer, &t.agent, &2), 0);
 }
