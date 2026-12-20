@@ -4893,7 +4893,8 @@ impl PermissionsContract {
 
     /// Dry-run validation of a multi-owner spend, identical to `can_spend`
     /// but requiring `threshold`-of-`owners` valid signers instead of a
-    /// single delegate-authorized owner (issue #326).
+    /// single delegate-authorized owner (issue #326). Returns
+    /// [`PermissionError::InvalidParam`] when `amount` is not positive.
     pub fn can_spend_multi(
         env: Env,
         primary_owner: Address,
@@ -4902,6 +4903,10 @@ impl PermissionsContract {
         amount: i128,
         merchant: Address,
     ) -> Result<(), PermissionError> {
+        if amount <= 0 {
+            return Err(PermissionError::InvalidParam);
+        }
+
         let key = DataKey::MultiPermission(primary_owner, delegate);
         let record: MultiOwnerPermission = match env.storage().persistent().get(&key) {
             Some(r) => r,
@@ -4959,6 +4964,7 @@ impl PermissionsContract {
     /// Execute a multi-owner delegated spend. Requires the delegate's
     /// authorization plus authorization from each address in `signers`; at
     /// least `threshold` of `signers` must be registered owners (issue #326).
+    /// Returns [`PermissionError::InvalidParam`] when `amount` is not positive.
     pub fn execute_spend_multi(
         env: Env,
         primary_owner: Address,
@@ -4967,6 +4973,10 @@ impl PermissionsContract {
         amount: i128,
         merchant: Address,
     ) -> Result<(), PermissionError> {
+        if amount <= 0 {
+            return Err(PermissionError::InvalidParam);
+        }
+
         delegate.require_auth();
 
         // Deduplicate signers before requiring auth or counting them toward
@@ -5375,6 +5385,10 @@ impl PermissionsContract {
         amount: i128,
         merchant: &Address,
     ) -> Result<(), PermissionError> {
+        if amount <= 0 {
+            return Err(PermissionError::InvalidParam);
+        }
+
         match grant.status {
             PermissionStatus::Active => {}
             PermissionStatus::Paused => return Err(PermissionError::PermissionPaused),
