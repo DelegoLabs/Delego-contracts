@@ -14,6 +14,8 @@ fn setup(env: &Env) -> (EscrowContractClient<'_>, Address, Address) {
         fee_bps: 250,
         min_amount: 1,
         max_amount: 1_000_000,
+        min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+        max_fee_ceiling_stroops: 0,
     };
     let address = env.register(EscrowContract, (config,));
     let client = EscrowContractClient::new(env, &address);
@@ -358,6 +360,8 @@ fn bootstrap_requires_both_signatures_and_missing_guardian_fails_closed() {
         fee_bps: 100,
         min_amount: 1,
         max_amount: 1000,
+        min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+        max_fee_ceiling_stroops: 0,
     };
     let address = env.register(EscrowContract, (config,));
     let client = EscrowContractClient::new(&env, &address);
@@ -434,7 +438,7 @@ fn get_fee_tiers_returns_registered_tiers() {
     let (client, admin, _) = setup(&env);
     register_standard_tiers(&env, &client, &admin);
 
-    let tiers = client.get_fee_tiers();
+    let tiers = client.current_fee_tiers();
     assert_eq!(tiers.len(), 3);
     assert_eq!(tiers.get(0).unwrap().volume_threshold_stroops, 0);
     assert_eq!(tiers.get(0).unwrap().fee_basis_points, 150);
@@ -479,17 +483,17 @@ fn compute_tiered_fee_calculates_correctly_at_each_tier() {
 
     // 1 000 USDC = 1_000_000_000 stroops at 1.5% = 15_000_000
     assert_eq!(
-        client.compute_tiered_fee(&1_000_000_000i128, &0i128).unwrap(),
+        client.compute_tiered_fee(&1_000_000_000i128, &0i128),
         15_000_000i128,
     );
     // same amount at silver → 1.0% = 10_000_000
     assert_eq!(
-        client.compute_tiered_fee(&1_000_000_000i128, &10_000_000_000i128).unwrap(),
+        client.compute_tiered_fee(&1_000_000_000i128, &10_000_000_000i128),
         10_000_000i128,
     );
     // same amount at gold → 0.5% = 5_000_000
     assert_eq!(
-        client.compute_tiered_fee(&1_000_000_000i128, &100_000_000_000i128).unwrap(),
+        client.compute_tiered_fee(&1_000_000_000i128, &100_000_000_000i128),
         5_000_000i128,
     );
 }
@@ -547,10 +551,7 @@ fn setup_disputed_escrow(
 
     // Add a token
     let token_admin = Address::generate(env);
-    let token_addr = env.register(
-        soroban_sdk::token::StellarAssetContract,
-        (token_admin.clone(),),
-    );
+    let token_addr = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
     let token_sac = soroban_sdk::token::StellarAssetClient::new(env, &token_addr);
     approve(env, client, admin, AdminAction::AddToken(token_addr.clone()));
 
@@ -673,10 +674,7 @@ fn submit_evidence_digest_rejects_on_non_disputed_escrow() {
     env.mock_all_auths();
 
     let token_admin = Address::generate(&env);
-    let token_addr  = env.register(
-        soroban_sdk::token::StellarAssetContract,
-        (token_admin.clone(),),
-    );
+    let token_addr  = env.register_stellar_asset_contract_v2(token_admin.clone()).address();
     let token_sac = soroban_sdk::token::StellarAssetClient::new(&env, &token_addr);
     approve(&env, &client, &admin, AdminAction::AddToken(token_addr.clone()));
 
@@ -751,10 +749,7 @@ fn get_evidence_digests_allows_arbiter_to_verify_records() {
 /// Helper: return a fresh token address (registered + whitelisted).
 fn fresh_token(env: &Env, client: &EscrowContractClient<'_>, admin: &Address) -> Address {
     let token_admin = Address::generate(env);
-    let token_addr = env.register(
-        soroban_sdk::token::StellarAssetContract,
-        (token_admin,),
-    );
+    let token_addr = env.register_stellar_asset_contract_v2(token_admin).address();
     approve(env, client, admin, AdminAction::AddToken(token_addr.clone()));
     token_addr
 }

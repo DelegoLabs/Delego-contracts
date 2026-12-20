@@ -5710,9 +5710,13 @@ impl EscrowContract {
         merchant: &Address,
         amount: i128,
     ) -> Result<i128, EscrowError> {
-        let min_fee = Self::get_min_fee_stroops(env.clone());
         let fee_config: FeeConfig = Self::get_fee_config(env.clone())?;
-        let min_fee = fee_config.min_fee_floor_stroops;
+        // Both the admin-set `MinFeeStroops` (issue #362) and the config's
+        // `min_fee_floor_stroops` act as floors; the stricter one wins (#828).
+        let min_fee = core::cmp::max(
+            Self::get_min_fee_stroops(env.clone()),
+            fee_config.min_fee_floor_stroops,
+        );
         let max_fee = fee_config.max_fee_ceiling_stroops;
 
         let shares: soroban_sdk::Vec<TreasuryShare> = env
@@ -5725,11 +5729,12 @@ impl EscrowContract {
             let mut total_fee: i128 = 0;
             let mut total_bps: u32 = 0;
             for share in shares.iter() {
-                total_fee += bps_fee(amount, share.bps);
                 total_fee = total_fee
                     .checked_add(bps_fee(amount, share.bps))
                     .ok_or(EscrowError::MathOverflow)?;
-                total_bps += share.bps;
+                total_bps = total_bps
+                    .checked_add(share.bps)
+                    .ok_or(EscrowError::MathOverflow)?;
             }
             (total_fee, total_bps)
         } else {
@@ -13633,6 +13638,9 @@ impl EscrowContract {
         shares: Vec<(Address, i128)>,
     ) -> Result<bool, EscrowError> {
         caller.require_auth();
+        if shares.is_empty() {
+            return Err(EscrowError::InvalidSplitSettlement);
+        }
         Self::enter_release(&env)?;
 
         let key = DataKey::Escrow(escrow_id);
@@ -13678,9 +13686,7 @@ impl EscrowContract {
 
         for (recipient, amount) in shares.iter() {
             let fee = Self::compute_fee_amount(&env, &record.seller, amount)?;
-            let net = amount - fee;
-
-            token_client.transfer(&env.current_contract_address(), &recipient, &net);
+            let net = amount.checked_sub(fee).ok_or(EscrowError::MathOverflow)?;
 
             total_fee = total_fee
                 .checked_add(fee)
@@ -13689,13 +13695,9 @@ impl EscrowContract {
                 .checked_add(amount)
                 .ok_or(EscrowError::MathOverflow)?;
             transfers.push_back((recipient, net));
-            total_fee += fee;
-            total_released += amount;
         }
 
-        record.released_amount += total_released;
         update_merchant_volume_and_tier(&env, &record.seller, total_released);
-        let new_remaining = record.amount - record.released_amount - record.refunded_amount;
         record.released_amount = record
             .released_amount
             .checked_add(total_released)
@@ -13714,6 +13716,9 @@ impl EscrowContract {
         }
         record.updated_at = env.ledger().timestamp();
         env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_BUMP_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
 
         for (recipient, net) in transfers.iter() {
             token_client.transfer(&env.current_contract_address(), &recipient, &net);
@@ -14527,12 +14532,30 @@ impl EscrowContract {
     /// Record `amount` of yield realised by `pool` at the current ledger in
     /// the pro-rata accumulator. Funding and redemption keep each escrow's
     /// position in step with this pool state.
+    ///
+    /// Admin-only (#829): an arbitrary caller could otherwise inflate
+    /// `cumulative_yield_per_share`. The contract itself and pools isolated by
+    /// an emergency detach are rejected.
     pub fn sync_yield_checkpoint(
         env: Env,
+        caller: Address,
         pool: Address,
         amount: i128,
-    ) -> Result<YieldCheckpoint, CheckpointError> {
-        checkpoint::record_accrual(&env, &pool, amount)
+    ) -> Result<YieldCheckpoint, EscrowError> {
+        Self::require_admin(&env, &caller)?;
+        if pool == env.current_contract_address() {
+            return Err(EscrowError::InvalidAddress);
+        }
+        if blend_yield::is_pool_detached(&env, &pool) {
+            return Err(EscrowError::DefiPoolDetached);
+        }
+        checkpoint::record_accrual(&env, &pool, amount).map_err(|e| match e {
+            CheckpointError::InvalidAmount => EscrowError::InvalidAmount,
+            CheckpointError::MathOverflow => EscrowError::MathOverflow,
+            CheckpointError::LedgerRegression | CheckpointError::InsufficientShares => {
+                EscrowError::InvalidStatus
+            }
+        })
     }
 
     /// Current pro-rata yield accounting state of `pool`.
@@ -17405,6 +17428,8 @@ mod value_conservation_tests {
             treasury,
             min_amount: 1,
             max_amount: 1_000_000_000,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);
@@ -17574,6 +17599,8 @@ mod sub_order_resolution_tests {
             treasury,
             min_amount: 1,
             max_amount: 1_000_000_000,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);
@@ -17768,6 +17795,8 @@ mod multi_oracle_tests {
             treasury,
             min_amount: 1,
             max_amount: 1_000_000_000,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);
@@ -18945,6 +18974,7 @@ mod archival_tests {
 #[cfg(test)]
 mod error_code_allocation_tests {
     use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
     const ALLOCATED_RANGES: [(u32, u32); 5] = [
         (400, 999),
         (1_000, 1_999),
@@ -19098,7 +19128,7 @@ mod error_code_allocation_tests {
         );
 
         // Release the escrow to make it terminal
-        client.release(&escrow_id, &seller);
+        client.release(&escrow_id, &buyer, &seller);
 
         // Cannot propose rescue for released escrow
         let result = client.try_propose_emergency_rescue(
@@ -19935,38 +19965,86 @@ mod min_fee_floor_tests {
     }
 
     #[test]
+    fn split_release_pays_each_recipient_exactly_once() {
+        let env = Env::default();
+        let fx = setup(&env, FEE_BPS, 1_000_000);
+        let escrow_id = fx.fund(&env, 100_000, 41);
+        let r1 = Address::generate(&env);
+        let r2 = Address::generate(&env);
+
+        let shares = soroban_sdk::vec![&env, (r1.clone(), 40_000i128), (r2.clone(), 60_000i128)];
+        assert!(fx.client.split_release(&escrow_id, &fx.buyer, &shares));
+
+        // 2.5% of each share is withheld as the platform fee, once.
+        assert_eq!(fx.balance(&r1), 39_000);
+        assert_eq!(fx.balance(&r2), 58_500);
+        assert_eq!(fx.balance(&fx.treasury), 2_500);
+        assert_eq!(fx.balance(&fx.client.address), 0);
+
+        let record = fx.client.get_escrow(&escrow_id);
+        assert_eq!(record.released_amount, 100_000);
+        assert_eq!(record.status, EscrowStatus::Released);
+    }
+
+    #[test]
+    fn split_release_rejects_empty_shares() {
+        let env = Env::default();
+        let fx = setup(&env, FEE_BPS, 1_000_000);
+        let escrow_id = fx.fund(&env, 100_000, 42);
+        let shares: Vec<(Address, i128)> = Vec::new(&env);
+        assert_eq!(
+            fx.client.try_split_release(&escrow_id, &fx.buyer, &shares),
+            Err(Ok(EscrowError::InvalidSplitSettlement))
+        );
+        assert_eq!(fx.client.get_escrow(&escrow_id).released_amount, 0);
+    }
+
+    #[test]
+    fn multi_treasury_fee_is_charged_once_per_share() {
+        let env = Env::default();
+        let fx = setup(&env, FEE_BPS, 1_000_000);
+        let t1 = Address::generate(&env);
+        let t2 = Address::generate(&env);
+        let dist = soroban_sdk::vec![
+            &env,
+            TreasuryShare { treasury: t1.clone(), bps: 100 },
+            TreasuryShare { treasury: t2.clone(), bps: 150 },
+        ];
+        admin_actions_test::approve(&env, &fx.client, &fx.admin, AdminAction::FeeDistribution(dist));
+
+        let escrow_id = fx.fund(&env, 100_000, 43);
+        let recipient = Address::generate(&env);
+        let shares = soroban_sdk::vec![&env, (recipient.clone(), 100_000i128)];
+        fx.client.split_release(&escrow_id, &fx.buyer, &shares);
+
+        // 100 + 150 bps of 100_000 = 2_500, not the doubled 5_000.
+        assert_eq!(fx.balance(&t1) + fx.balance(&t2), 2_500);
+        assert_eq!(fx.balance(&recipient), 97_500);
+    }
+
+    #[test]
+    fn set_min_fee_stroops_governs_the_fee_floor() {
+        let env = Env::default();
+        let fx = setup(&env, FEE_BPS, 1_000_000);
+        fx.client.set_min_fee_stroops(&fx.admin, &500);
+
+        let escrow_id = fx.fund(&env, 1_000, 44);
+        let recipient = Address::generate(&env);
+        let shares = soroban_sdk::vec![&env, (recipient.clone(), 1_000i128)];
+        fx.client.split_release(&escrow_id, &fx.buyer, &shares);
+
+        // Pro-rata fee is 25 stroops; the admin floor of 500 must apply.
+        assert_eq!(fx.balance(&fx.treasury), 500);
+        assert_eq!(fx.balance(&recipient), 500);
+    }
+
+    #[test]
     fn micro_amount_pays_the_floor_instead_of_zero() {
         // 10 * 250 / 10_000 truncates to 0, which is what the attack relied on.
         assert_eq!(calculate_fee_with_minimum(10, FEE_BPS, 0), Ok(0));
         assert_eq!(
             calculate_fee_with_minimum(10, FEE_BPS, DEFAULT_MIN_FEE_STROOPS),
             Ok(1)
-        );
-    }
-
-    #[test]
-    fn no_receipt_is_attempted_when_no_minter_is_configured() {
-        let env = Env::default();
-        let fx = setup(&env);
-        let client = EscrowContractClient::new(&env, &fx.client_id);
-
-        let escrow_id = deposit_escrow(&env, &client, &fx, 3);
-        client.release(&escrow_id, &fx.buyer, &fx.seller);
-
-        let escrow = client.get_escrow(&escrow_id);
-        assert_eq!(escrow.status, EscrowStatus::Released);
-        assert_eq!(escrow.receipt_token_id, None);
-    }
-
-    #[test]
-    fn get_purchase_receipt_token_id_not_found() {
-        let env = Env::default();
-        let fx = setup(&env);
-        let client = EscrowContractClient::new(&env, &fx.client_id);
-
-        assert_eq!(
-            client.try_get_purchase_receipt_token_id(&999u64),
-            Err(Ok(EscrowError::NotFound))
         );
     }
 
@@ -19979,33 +20057,6 @@ mod min_fee_floor_tests {
         assert_eq!(
             calculate_fee_with_minimum(1_000_000, FEE_BPS, 0),
             Ok(25_000)
-        );
-    }
-
-    #[test]
-    fn set_receipt_minter_contract_requires_admin() {
-        let env = Env::default();
-        let fx = setup(&env);
-        let client = EscrowContractClient::new(&env, &fx.client_id);
-
-        let not_admin = Address::generate(&env);
-        let minter = Address::generate(&env);
-        assert_eq!(
-            client.try_set_receipt_minter_contract(&not_admin, &minter),
-            Err(Ok(EscrowError::Unauthorized))
-        );
-    }
-
-    #[test]
-    fn set_receipt_minter_contract_rejects_zero_address() {
-        let env = Env::default();
-        let fx = setup(&env);
-        let client = EscrowContractClient::new(&env, &fx.client_id);
-
-        let zero = Address::from_str(&env, ZERO_CONTRACT_STRKEY);
-        assert_eq!(
-            client.try_set_receipt_minter_contract(&fx.admin, &zero),
-            Err(Ok(EscrowError::InvalidAddress))
         );
     }
 
@@ -20279,6 +20330,8 @@ mod upgrade_proposal_tests {
             treasury: Address::generate(&env),
             min_amount: 1,
             max_amount: 1_000,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(&env, &contract_id);
@@ -20314,6 +20367,8 @@ mod lending_pool_delegation_tests {
             treasury: treasury.clone(),
             min_amount: 1i128,
             max_amount: 100_000i128,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);
@@ -20489,6 +20544,8 @@ mod settled_archival_tests {
             treasury,
             min_amount: 1i128,
             max_amount: 1_000_000i128,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);

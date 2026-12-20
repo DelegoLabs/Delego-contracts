@@ -5,7 +5,7 @@
 // into the same Blend-compatible pool (issue #770).
 
 use delego_escrow::{
-    checkpoint::YIELD_PRECISION, AdminAction, CheckpointError, EscrowConfig, EscrowContract,
+    checkpoint::YIELD_PRECISION, AdminAction, EscrowConfig, EscrowError, EscrowContract,
     EscrowContractClient, YieldBearingEscrowConfig,
 };
 use delego_interfaces::blend::{Positions, Request, RATE_SCALE, SUPPLY, WITHDRAW};
@@ -225,14 +225,14 @@ fn yield_is_split_pro_rata_between_two_escrows_in_one_pool() {
     f.advance(100);
     assert_eq!(
         f.client
-            .sync_yield_checkpoint(&f.pool, &1_000)
+            .sync_yield_checkpoint(&f.admin, &f.pool, &1_000)
             .cumulative_yield_per_share,
         YIELD_PRECISION
     );
 
     let late = f.fund_blend_escrow();
     f.advance(100);
-    f.client.sync_yield_checkpoint(&f.pool, &1_000);
+    f.client.sync_yield_checkpoint(&f.admin, &f.pool, &1_000);
 
     assert_eq!(f.position(early).pending_yield, 1_500);
     assert_eq!(f.position(late).pending_yield, 500);
@@ -255,7 +255,7 @@ fn checkpoint_getter_reflects_accrual_before_settlement() {
     assert_eq!(before.pending_yield, 0);
 
     f.advance(10);
-    f.client.sync_yield_checkpoint(&f.pool, &777);
+    f.client.sync_yield_checkpoint(&f.admin, &f.pool, &777);
 
     let after = f.client.get_escrow_yield_position(&f.pool, &escrow_id);
     assert_eq!(after.pending_yield, 777);
@@ -269,7 +269,28 @@ fn checkpoint_getter_reflects_accrual_before_settlement() {
 fn negative_accrual_is_rejected() {
     let f = Fixture::new();
     assert_eq!(
-        f.client.try_sync_yield_checkpoint(&f.pool, &-1),
-        Err(Ok(CheckpointError::InvalidAmount))
+        f.client.try_sync_yield_checkpoint(&f.admin, &f.pool, &-1),
+        Err(Ok(EscrowError::InvalidAmount))
+    );
+}
+
+#[test]
+fn non_admin_cannot_sync_yield_checkpoint() {
+    let f = Fixture::new();
+    let stranger = Address::generate(&f.env);
+    assert_eq!(
+        f.client.try_sync_yield_checkpoint(&stranger, &f.pool, &1_000),
+        Err(Ok(EscrowError::Unauthorized))
+    );
+    assert_eq!(f.client.get_yield_pool_state(&f.pool).total_accrued, 0);
+}
+
+#[test]
+fn contract_address_is_rejected_as_pool() {
+    let f = Fixture::new();
+    assert_eq!(
+        f.client
+            .try_sync_yield_checkpoint(&f.admin, &f.client.address, &1_000),
+        Err(Ok(EscrowError::InvalidAddress))
     );
 }

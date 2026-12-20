@@ -382,6 +382,7 @@ impl EscrowContract {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use soroban_sdk::vec;
     use soroban_sdk::testutils::{Address as _, Events};
     use soroban_sdk::token::StellarAssetClient;
 
