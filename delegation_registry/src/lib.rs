@@ -2464,7 +2464,6 @@ impl DelegationRegistry {
 
                     env.storage().persistent().set(&DataKey::Delegation(id), &record);
                     Self::write_delegation_v2(&env, &record);
-                    Self::store_snapshot(&env, id, &record);
 
                     let entries_removed = Self::sweep_auxiliary_keys(&env, id);
                     rent_reclaimed += (entries_removed as i128) * RENT_RECLAIMED_PER_ENTRY_STROOPS;
@@ -2560,9 +2559,25 @@ impl DelegationRegistry {
     fn remove_auxiliary_config_keys(env: &Env, delegation_id: u64) -> u32 {
         let mut entries_removed: u32 = 0;
 
+        // Remove the merchant filter and all associated MerchantSpent entries
+        // to prevent storage leakage for each whitelisted merchant.
+        if let Some(filter) = env.storage().persistent().get::<_, DelegationMerchantFilter>(
+            &DataKey::MerchantFilter(delegation_id),
+        ) {
+            for merchant in filter.allowed_merchants.iter() {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::MerchantSpent(delegation_id, merchant));
+                entries_removed += 1;
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::MerchantFilter(delegation_id));
+            entries_removed += 1;
+        }
+
         for key in [
             DataKey::SpendRateLimit(delegation_id),
-            DataKey::MerchantFilter(delegation_id),
             DataKey::KeeperLastBountyLedger(delegation_id),
             // Issue #760: keeper assignment stored by heartbeat.rs must be
             // removed when the delegation is swept so no orphaned config

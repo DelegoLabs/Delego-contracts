@@ -751,6 +751,61 @@ fn test_sweep_expired_batch_tolerates_missing_auxiliary_keys() {
 }
 
 #[test]
+fn test_sweep_expired_batch_removes_merchant_spent_entries() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    env.ledger().set_sequence_number(100);
+    let label = Symbol::new(&env, "Merchant_Spent_Cleanup");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100);
+    
+    // Configure merchant filter with multiple merchants
+    let mut allowed_merchants = Vec::new(&env);
+    let merchant1 = Address::generate(&env);
+    let merchant2 = Address::generate(&env);
+    let merchant3 = Address::generate(&env);
+    allowed_merchants.push_back(merchant1.clone());
+    allowed_merchants.push_back(merchant2.clone());
+    allowed_merchants.push_back(merchant3.clone());
+    
+    client.set_merchant_filter(
+        &id,
+        &DelegationMerchantFilter {
+            allowed_merchants: allowed_merchants.clone(),
+            is_strict_whitelist: true,
+            max_per_merchant_stroops: 5_000,
+        },
+    );
+    
+    // Record spends with each merchant
+    client.authorize_merchant_checkout(&id, &agent_id, &merchant1, &300);
+    client.authorize_merchant_checkout(&id, &agent_id, &merchant2, &400);
+    client.authorize_merchant_checkout(&id, &agent_id, &merchant3, &500);
+    
+    // Verify the merchant spent entries exist before sweep
+    assert_eq!(client.get_merchant_spent(&id, &merchant1), 300);
+    assert_eq!(client.get_merchant_spent(&id, &merchant2), 400);
+    assert_eq!(client.get_merchant_spent(&id, &merchant3), 500);
+    
+    env.ledger().set_sequence_number(300);
+    
+    // Sweep the delegation
+    let mut ids = Vec::new(&env);
+    ids.push_back(id);
+    let swept = client.sweep_expired(&ids);
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept.get(0).unwrap(), id);
+    
+    // Verify all merchant spent entries are removed (keys no longer exist)
+    assert_eq!(client.get_merchant_spent(&id, &merchant1), 0);
+    assert_eq!(client.get_merchant_spent(&id, &merchant2), 0);
+    assert_eq!(client.get_merchant_spent(&id, &merchant3), 0);
+    
+    // Verify the merchant filter itself is also removed
+    assert_eq!(client.get_merchant_filter(&id), None);
+}
+
+#[test]
 fn test_get_expired_delegations_returns_correct_list() {
     let (env, client, _, owner, agent_id, permissions_contract) = setup();
     env.mock_all_auths();
@@ -4407,4 +4462,169 @@ fn test_spend_rate_limit_i128_max_cap_cannot_be_bypassed() {
         client.get_spend_rate_limit(&id).unwrap().current_window_spend,
         i128::MAX
     );
+}
+
+#[test]
+fn test_submit_heartbeat_rejects_zero_address() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let zero_address = Address::from_str(&env, ZERO_ACCOUNT_STRKEY);
+    let result = client.try_submit_heartbeat(&zero_address);
+    assert_eq!(result, Err(Ok(DelegationError::InvalidParam)));
+}
+
+#[test]
+fn test_submit_heartbeat_emits_event() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let keeper = Address::generate(&env);
+    client.submit_heartbeat(&keeper);
+
+    let events = env.events().all();
+    let found = events.iter().any(|(_, topics, _)| {
+        let t: soroban_sdk::Vec<soroban_sdk::Val> = topics;
+        t.len() >= 2
+            && Symbol::try_from_val(&env, &t.get(0).unwrap()).ok() == Some(symbol_short!("deleg"))
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).ok()
+                == Some(symbol_short!("kpr_hb"))
+    });
+    assert!(found, "KeeperHeartbeat event not emitted");
+}
+
+#[test]
+fn test_remove_delegation_keepers_removes_assignment() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Keepers_Remove");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+    assert!(client.get_delegation_keepers(&id).is_some());
+
+    // Remove the keeper assignment
+    let result = client.remove_delegation_keepers(&id);
+    assert_eq!(result, true);
+    assert!(client.get_delegation_keepers(&id).is_none());
+
+    // Verify event was emitted
+    let events = env.events().all();
+    let found = events.iter().any(|(_, topics, _)| {
+        let t: soroban_sdk::Vec<soroban_sdk::Val> = topics;
+        t.len() >= 2
+            && Symbol::try_from_val(&env, &t.get(0).unwrap()).ok() == Some(symbol_short!("deleg"))
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).ok()
+                == Some(symbol_short!("kpr_clr"))
+    });
+    assert!(found, "KeeperAssignmentCleared event not emitted");
+}
+
+#[test]
+fn test_remove_delegation_keepers_idempotent_when_no_assignment() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "No_Keepers_Remove");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    // No keepers configured
+    let result = client.remove_delegation_keepers(&id);
+    assert_eq!(result, false);
+
+    // A second call must also return false, not error
+    let result = client.remove_delegation_keepers(&id);
+    assert_eq!(result, false);
+}
+
+#[test]
+fn test_remove_delegation_keepers_requires_owner_auth() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Auth_Check_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    let other = Address::generate(&env);
+    let result = client.try_remove_delegation_keepers(&id, &other);
+    assert_eq!(result, Err(Ok(DelegationError::NotAuthorized)));
+}
+
+#[test]
+fn test_resolve_execution_keeper_rejects_paused_delegation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Paused_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    client.pause_delegation(&id);
+    let result = client.try_resolve_execution_keeper(&id);
+    assert_eq!(result, Err(Ok(DelegationError::NotActive)));
+}
+
+#[test]
+fn test_resolve_execution_keeper_rejects_expired_delegation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Expired_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100);
+    env.ledger().set_sequence_number(200);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    let result = client.try_resolve_execution_keeper(&id);
+    assert_eq!(result, Err(Ok(DelegationError::Expired)));
+}
+
+#[test]
+fn test_resolve_execution_keeper_rejects_revoked_delegation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Revoked_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    client.revoke_delegation(&id);
+    let result = client.try_resolve_execution_keeper(&id);
+    assert_eq!(result, Err(Ok(DelegationError::NotActive)));
+}
+
+#[test]
+fn test_resolve_execution_keeper_still_works_after_clearing_keepers() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Clear_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    // Remove keepers
+    client.remove_delegation_keepers(&id);
+    assert!(client.get_delegation_keepers(&id).is_none());
+
+    // Now resolve_execution_keeper should return KeepersNotConfigured
+    let result = client.try_resolve_execution_keeper(&id);
+    assert_eq!(result, Err(Ok(DelegationError::KeepersNotConfigured)));
 }
