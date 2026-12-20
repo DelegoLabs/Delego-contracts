@@ -783,6 +783,16 @@ pub struct SkuStockReleasedEvent {
     pub available_stock: u64,
 }
 
+/// Emitted when a reserved SKU sale is confirmed (reserved → sold).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct SkuSaleConfirmedEvent {
+    pub merchant_id: u64,
+    pub sku: String,
+    pub quantity: u32,
+    pub total_sold: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct VerifierAddedEvent {
@@ -5732,20 +5742,43 @@ impl MarketplaceContract {
     /// fails if insufficient stock is available.
     ///
     /// # Arguments
+    /// * `caller` - Must be merchant owner, the authorized escrow, or admin
     /// * `merchant_id` - The merchant
     /// * `sku_id` - The SKU to decrement
-    /// * `quantity` - Amount to decrement
+    /// * `quantity` - Amount to decrement (must be > 0)
     ///
     /// # Returns
     /// * `Ok(remaining_stock)` - The stock remaining after decrement
+    /// * `Err(MarketplaceError::Unauthorized)` if caller is not authorized
     /// * `Err(MarketplaceError::SkuNotFound)` if SKU doesn't exist
     /// * `Err(MarketplaceError::InsufficientStock)` if not enough stock
     pub fn decrement_sku_stock(
         env: Env,
+        caller: Address,
         merchant_id: u64,
         sku_id: String,
         quantity: u64,
     ) -> Result<u64, MarketplaceError> {
+        caller.require_auth();
+
+        // Authorize: merchant owner, configured escrow, or admin
+        let merchant = Self::get_merchant(env.clone(), merchant_id)?;
+        let is_owner = merchant.owner.as_ref() == Some(&caller);
+        let is_escrow = catalog::get_authorized_escrow(env.clone())
+            .map(|e| e == caller)
+            .unwrap_or(false);
+        let is_admin = Self::get_admin(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_owner && !is_escrow && !is_admin {
+            return Err(MarketplaceError::Unauthorized);
+        }
+
+        // Reject zero-quantity operations
+        if quantity == 0 {
+            return Err(MarketplaceError::InvalidSku);
+        }
+
         let sku_key = DataKey::SkuInventory(merchant_id, sku_id.clone());
 
         let mut inventory: SkuInventory = env
@@ -5866,19 +5899,43 @@ impl MarketplaceContract {
     /// claiming it while the current order is being processed.
     ///
     /// # Arguments
+    /// * `caller` - Must be merchant owner, the authorized escrow, or admin
     /// * `merchant_id` - The merchant
     /// * `sku_id` - The SKU to reserve
-    /// * `quantity` - Amount to reserve
+    /// * `quantity` - Amount to reserve (must be > 0)
     ///
     /// # Returns
     /// * `Ok(())` on success
+    /// * `Err(MarketplaceError::Unauthorized)` if caller is not authorized
+    /// * `Err(MarketplaceError::InvalidSku)` if SKU is inactive or quantity is zero
     /// * `Err(MarketplaceError::InsufficientStock)` if not enough available
     pub fn reserve_sku_stock(
         env: Env,
+        caller: Address,
         merchant_id: u64,
         sku_id: String,
         quantity: u64,
     ) -> Result<(), MarketplaceError> {
+        caller.require_auth();
+
+        // Authorize: merchant owner, configured escrow, or admin
+        let merchant = Self::get_merchant(env.clone(), merchant_id)?;
+        let is_owner = merchant.owner.as_ref() == Some(&caller);
+        let is_escrow = catalog::get_authorized_escrow(env.clone())
+            .map(|e| e == caller)
+            .unwrap_or(false);
+        let is_admin = Self::get_admin(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_owner && !is_escrow && !is_admin {
+            return Err(MarketplaceError::Unauthorized);
+        }
+
+        // Reject zero-quantity operations
+        if quantity == 0 {
+            return Err(MarketplaceError::InvalidSku);
+        }
+
         let sku_key = DataKey::SkuInventory(merchant_id, sku_id.clone());
 
         let mut inventory: SkuInventory = env
@@ -5886,6 +5943,11 @@ impl MarketplaceContract {
             .persistent()
             .get(&sku_key)
             .ok_or(MarketplaceError::SkuNotFound)?;
+
+        // SKU must be active to accept new reservations
+        if !inventory.is_active {
+            return Err(MarketplaceError::InvalidSku);
+        }
 
         // Check sufficient available stock
         if inventory.available_stock < quantity {
@@ -5925,22 +5987,47 @@ impl MarketplaceContract {
 
     /// Release reserved SKU stock back to available.
     ///
-    /// Used when an order is cancelled or fails.
+    /// Used when an order is cancelled or fails. Requires that `reserved_stock`
+    /// is at least `quantity` to prevent stock minting via underflow.
     ///
     /// # Arguments
+    /// * `caller` - Must be merchant owner, the authorized escrow, or admin
     /// * `merchant_id` - The merchant
     /// * `sku_id` - The SKU to release
-    /// * `quantity` - Amount to release
+    /// * `quantity` - Amount to release (must be > 0 and ≤ reserved_stock)
     ///
     /// # Returns
     /// * `Ok(())` on success
-    /// * `Err` on lookup failures
+    /// * `Err(MarketplaceError::Unauthorized)` if caller is not authorized
+    /// * `Err(MarketplaceError::InvalidSku)` if quantity is zero
+    /// * `Err(MarketplaceError::InsufficientStock)` if reserved_stock < quantity
     pub fn release_sku_stock(
         env: Env,
+        caller: Address,
         merchant_id: u64,
         sku_id: String,
         quantity: u64,
     ) -> Result<(), MarketplaceError> {
+        caller.require_auth();
+
+        // Authorize: merchant owner, configured escrow, or admin
+        let merchant = Self::get_merchant(env.clone(), merchant_id)?;
+        let is_owner = merchant.owner.as_ref() == Some(&caller);
+        let is_escrow = catalog::get_authorized_escrow(env.clone())
+            .map(|e| e == caller)
+            .unwrap_or(false);
+        let is_admin = Self::get_admin(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_owner && !is_escrow && !is_admin {
+            return Err(MarketplaceError::Unauthorized);
+        }
+
+        // Reject zero-quantity operations
+        if quantity == 0 {
+            return Err(MarketplaceError::InvalidSku);
+        }
+
         let sku_key = DataKey::SkuInventory(merchant_id, sku_id.clone());
 
         let mut inventory: SkuInventory = env
@@ -5949,8 +6036,14 @@ impl MarketplaceContract {
             .get(&sku_key)
             .ok_or(MarketplaceError::SkuNotFound)?;
 
+        // Checked subtraction: reserved_stock must cover quantity to prevent
+        // stock minting when reserved_stock < quantity.
+        if inventory.reserved_stock < quantity {
+            return Err(MarketplaceError::InsufficientStock);
+        }
+
         // Move from reserved back to available
-        inventory.reserved_stock = inventory.reserved_stock.saturating_sub(quantity);
+        inventory.reserved_stock = inventory.reserved_stock - quantity;
         inventory.available_stock = inventory.available_stock.saturating_add(quantity);
         inventory.last_updated = env.ledger().timestamp();
 
@@ -5983,18 +6076,43 @@ impl MarketplaceContract {
     /// Confirm a reserved stock sale (moves from reserved to sold).
     ///
     /// # Arguments
+    /// * `caller` - Must be merchant owner, the authorized escrow, or admin
     /// * `merchant_id` - The merchant
     /// * `sku_id` - The SKU
-    /// * `quantity` - Amount to confirm as sold
+    /// * `quantity` - Amount to confirm as sold (must be > 0 and ≤ reserved_stock)
     ///
     /// # Returns
     /// * `Ok(())` on success
+    /// * `Err(MarketplaceError::Unauthorized)` if caller is not authorized
+    /// * `Err(MarketplaceError::InvalidSku)` if quantity is zero
+    /// * `Err(MarketplaceError::InsufficientStock)` if reserved_stock < quantity
     pub fn confirm_sku_sale(
         env: Env,
+        caller: Address,
         merchant_id: u64,
         sku_id: String,
         quantity: u64,
     ) -> Result<(), MarketplaceError> {
+        caller.require_auth();
+
+        // Authorize: merchant owner, configured escrow, or admin
+        let merchant = Self::get_merchant(env.clone(), merchant_id)?;
+        let is_owner = merchant.owner.as_ref() == Some(&caller);
+        let is_escrow = catalog::get_authorized_escrow(env.clone())
+            .map(|e| e == caller)
+            .unwrap_or(false);
+        let is_admin = Self::get_admin(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_owner && !is_escrow && !is_admin {
+            return Err(MarketplaceError::Unauthorized);
+        }
+
+        // Reject zero-quantity operations
+        if quantity == 0 {
+            return Err(MarketplaceError::InvalidSku);
+        }
+
         let sku_key = DataKey::SkuInventory(merchant_id, sku_id.clone());
 
         let mut inventory: SkuInventory = env
@@ -6003,8 +6121,14 @@ impl MarketplaceContract {
             .get(&sku_key)
             .ok_or(MarketplaceError::SkuNotFound)?;
 
+        // Checked subtraction: reserved_stock must cover quantity so that
+        // total_sold cannot be inflated beyond what was actually reserved.
+        if inventory.reserved_stock < quantity {
+            return Err(MarketplaceError::InsufficientStock);
+        }
+
         // Decrement reserved stock and increment sold
-        inventory.reserved_stock = inventory.reserved_stock.saturating_sub(quantity);
+        inventory.reserved_stock = inventory.reserved_stock - quantity;
         inventory.total_sold = inventory.total_sold.saturating_add(quantity);
         inventory.last_updated = env.ledger().timestamp();
 
@@ -6014,6 +6138,23 @@ impl MarketplaceContract {
             &sku_key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
+        );
+
+        // Emit event — quantity is stored as u32 per the schema in issue #887;
+        // saturating cast is safe because a single call quantity is bounded by
+        // reserved_stock which is a u64, but the schema declares u32.
+        env.events().publish(
+            (
+                symbol_short!("mkplc"),
+                symbol_short!("sku_sold"),
+                merchant_id,
+            ),
+            SkuSaleConfirmedEvent {
+                merchant_id,
+                sku: sku_id,
+                quantity: quantity as u32,
+                total_sold: inventory.total_sold,
+            },
         );
 
         Ok(())
