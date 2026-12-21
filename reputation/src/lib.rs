@@ -1039,6 +1039,10 @@ pub enum DataKey {
     /// Counts dispute-free orders for penalty recovery.
     DisputeFreeOrderCount(Address), // Maps merchant -> u32
 
+    /// Authorized validator stake amounts keyed by validator address.
+    /// Set by the admin, used by cast_dispute_vote to look up voter weight.
+    ValidatorStake(Address), // Maps validator -> i128
+
     /// Rehabilitation program by merchant address
     RehabilitationProgram(Address),
     /// Counter for fraud reports (report_id generator)
@@ -1061,6 +1065,9 @@ pub enum DataKey {
     FraudPenalty(Address),
     /// Ed25519 public key registered for a carrier oracle address.
     CarrierOracle(Address),
+    /// Tracking set for verified carrier proofs to prevent replay attacks.
+    /// Maps (tracking_number_hash) to verify a proof can only be verified once.
+    VerifiedCarrierProof(BytesN<32>),
     /// Ledger sequence of the last review `.0` (buyer) left for `.1` (seller).
     /// Drives the review-flooding cooldown (issue #393).
     LastReviewLedger(Address, Address),
@@ -1099,6 +1106,9 @@ pub enum DataKey {
     /// Appeal bond currently escrowed for a merchant, in stroops. Accounting
     /// mirror of the bond tokens the contract holds on their behalf.
     AppealBond(Address),
+    /// Total appeal bonds currently escrowed across all merchants, in stroops.
+    /// Used to validate bond token swaps without trusting raw token balance.
+    TotalEscrowedAppealBonds,
     /// Registry of addresses allowed to vote on appeals.
     AppealArbiter(Address),
     /// Bond forfeited to a charity address, in stroops.
@@ -3412,19 +3422,27 @@ impl ReputationContract {
 
     /// Cast a dispute quorum vote for a peer validator resolution.
     /// Validators vote on 'buyer', 'merchant', or 'split' verdicts with their
-    /// staked vote weight. Quorum is reached at 66% weighted consensus.
+    /// authorized staked vote weight stored by the admin. Quorum is reached at 
+    /// 66% weighted consensus.
     pub fn cast_dispute_vote(
         env: Env,
         caller: Address,
         dispute_id: u64,
         verdict: Symbol,
-        staked_vote_weight: i128,
     ) -> Result<(), ReputationError> {
         caller.require_auth();
 
         if !algorithm::validate_verdict_symbol(verdict.clone(), &env) {
             return Err(ReputationError::InvalidVerdictSymbol);
         }
+
+        // Look up the validator's authorized stake weight from storage
+        let stake_key = DataKey::ValidatorStake(caller.clone());
+        let staked_vote_weight: i128 = env
+            .storage()
+            .persistent()
+            .get(&stake_key)
+            .ok_or(ReputationError::InvalidParam)?;
 
         if staked_vote_weight <= 0 {
             return Err(ReputationError::InvalidParam);
@@ -3447,7 +3465,7 @@ impl ReputationContract {
         // Record the vote
         let vote = DisputeQuorumVote {
             dispute_id,
-            validator: caller,
+            validator: caller.clone(),
             verdict: verdict.clone(),
             staked_vote_weight,
         };
@@ -3457,6 +3475,16 @@ impl ReputationContract {
             &vote_key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
+        );
+
+        // Emit a vote event
+        env.events().publish(
+            (
+                symbol_short!("reput"),
+                symbol_short!("vote"),
+                caller.clone(),
+            ),
+            vote,
         );
 
         Ok(())
@@ -4435,10 +4463,12 @@ impl ReputationContract {
         }
 
         // A bond token swap must not strand an outstanding bond.
+        // Check the tracked total instead of raw balance to prevent DoS via
+        // minimal stroop transfers.
         if let Some(current) = appeals::load_config(&env) {
             if current.bond_token != bond_token {
-                let token_client = token::Client::new(&env, &current.bond_token);
-                if token_client.balance(&env.current_contract_address()) > 0 {
+                let total_escrowed = appeals::load_total_escrowed_bonds(&env);
+                if total_escrowed > 0 {
                     return Err(ReputationError::InvalidParam);
                 }
             }
@@ -4564,8 +4594,14 @@ impl ReputationContract {
         // Escrow the bond: the tokens are pulled from the merchant into this
         // contract and stay there until the appeal is resolved.
         appeals::escrow_bond(&env, &merchant, &config.bond_token, bond_stroops);
-        let escrowed = appeals::escrowed_bond(&env, &merchant) + bond_stroops;
+        let current_escrowed = appeals::escrowed_bond(&env, &merchant);
+        let escrowed = current_escrowed.checked_add(bond_stroops).unwrap_or(current_escrowed);
         appeals::set_escrowed_bond(&env, &merchant, escrowed);
+        
+        // Track total escrowed bonds to prevent DoS via token balance checks
+        let current_total = appeals::load_total_escrowed_bonds(&env);
+        let new_total = current_total.checked_add(bond_stroops).unwrap_or(current_total);
+        appeals::set_total_escrowed_bonds(&env, new_total);
 
         let appeal = ReviewAppeal {
             review_id,
@@ -4622,6 +4658,11 @@ impl ReputationContract {
             return Err(ReputationError::AppealAlreadyResolved);
         }
 
+        // Prevent an arbiter who is also the appeal's merchant from voting
+        if arbiter == appeal.merchant {
+            return Err(ReputationError::InvalidParam);
+        }
+
         let deadline =
             appeals::load_deadline(&env, review_id).ok_or(ReputationError::ReviewAppealNotFound)?;
         if env.ledger().sequence() as u64 > deadline {
@@ -4663,6 +4704,12 @@ impl ReputationContract {
             let refunded = appeals::escrowed_bond(&env, &appeal.merchant)
                 .saturating_sub(appeal.appeal_bond_stroops);
             appeals::set_escrowed_bond(&env, &appeal.merchant, refunded);
+            
+            // Update total escrowed bonds
+            let current_total = appeals::load_total_escrowed_bonds(&env);
+            let new_total = current_total.saturating_sub(appeal.appeal_bond_stroops);
+            appeals::set_total_escrowed_bonds(&env, new_total);
+            
             appeals::release_bond(
                 &env,
                 &appeal.merchant,
@@ -4686,6 +4733,12 @@ impl ReputationContract {
             let forfeited = appeals::escrowed_bond(&env, &appeal.merchant)
                 .saturating_sub(appeal.appeal_bond_stroops);
             appeals::set_escrowed_bond(&env, &appeal.merchant, forfeited);
+            
+            // Update total escrowed bonds
+            let current_total = appeals::load_total_escrowed_bonds(&env);
+            let new_total = current_total.saturating_sub(appeal.appeal_bond_stroops);
+            appeals::set_total_escrowed_bonds(&env, new_total);
+            
             appeals::credit_charity(&env, &config.charity, appeal.appeal_bond_stroops);
             appeals::release_bond(
                 &env,
@@ -4736,6 +4789,12 @@ impl ReputationContract {
         let refunded = appeals::escrowed_bond(&env, &appeal.merchant)
             .saturating_sub(appeal.appeal_bond_stroops);
         appeals::set_escrowed_bond(&env, &appeal.merchant, refunded);
+        
+        // Update total escrowed bonds
+        let current_total = appeals::load_total_escrowed_bonds(&env);
+        let new_total = current_total.saturating_sub(appeal.appeal_bond_stroops);
+        appeals::set_total_escrowed_bonds(&env, new_total);
+        
         appeals::release_bond(
             &env,
             &appeal.merchant,
@@ -4789,6 +4848,12 @@ impl ReputationContract {
         let refunded = appeals::escrowed_bond(&env, &appeal.merchant)
             .saturating_sub(appeal.appeal_bond_stroops);
         appeals::set_escrowed_bond(&env, &appeal.merchant, refunded);
+        
+        // Update total escrowed bonds
+        let current_total = appeals::load_total_escrowed_bonds(&env);
+        let new_total = current_total.saturating_sub(appeal.appeal_bond_stroops);
+        appeals::set_total_escrowed_bonds(&env, new_total);
+        
         appeals::release_bond(
             &env,
             &appeal.merchant,
@@ -4909,6 +4974,51 @@ impl ReputationContract {
         arbitration::initialize_panel(&env, dispute_id, arbiters, assigned_arbiter)
     }
 
+    /// Sets the authorized staked vote weight for a validator in dispute quorum voting.
+    /// Admin-only. Setting to 0 or negative effectively deregisters the validator.
+    pub fn set_validator_stake(
+        env: Env,
+        admin: Address,
+        validator: Address,
+        stake: i128,
+    ) -> Result<(), ReputationError> {
+        admin.require_auth();
+        Self::require_caller_is_admin(&env, &admin)?;
+
+        if stake <= 0 {
+            // Remove validator stake entry if set to 0 or negative
+            env.storage()
+                .persistent()
+                .remove(&DataKey::ValidatorStake(validator.clone()));
+        } else {
+            let key = DataKey::ValidatorStake(validator.clone());
+            env.storage().persistent().set(&key, &stake);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_BUMP_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
+
+        env.events().publish(
+            (
+                symbol_short!("reput"),
+                symbol_short!("val_stake"),
+                validator.clone(),
+            ),
+            stake,
+        );
+
+        Ok(())
+    }
+
+    /// Returns the authorized staked vote weight for a validator, if set.
+    pub fn get_validator_stake(env: Env, validator: Address) -> Option<i128> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::ValidatorStake(validator))
+    }
+
     /// Cast a vote as a member of a dispute's arbiter panel.
     pub fn cast_arbitration_vote(
         env: Env,
@@ -4948,6 +5058,7 @@ impl ReputationContract {
 
 use delego_interfaces::ReputationReaderTrait;
 
+#[contractimpl]
 impl ReputationReaderTrait for ReputationContract {
     fn get_merchant_rating(env: Env, merchant: Address) -> Result<u32, u32> {
         match Self::get_reputation(env, merchant) {
