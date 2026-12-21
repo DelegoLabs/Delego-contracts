@@ -465,6 +465,9 @@ pub enum MarketplaceError {
     /// The buyer or merchant supplied with a review attestation does not match
     /// the issued record (issue #558).
     ReviewAttestationMismatch = 5040,
+    /// The merchant's dispute reserve pool still holds a balance or carries
+    /// outstanding liability, so deregistration would strand those funds.
+    ReservePoolNotEmpty = 5041,
 }
 
 // ---------------------------------------------------------------------------
@@ -4396,7 +4399,10 @@ impl MarketplaceContract {
     ///
     /// # Returns
     /// * `Ok(())` if deregistration and refund succeed
-    /// * `Err(MarketplaceError::HasOpenEscrows)` if merchant has active escrows
+    /// * `Err(MarketplaceError::ActiveOrdersPending)` if merchant has active escrows
+    /// * `Err(MarketplaceError::MerchantSuspended)` if the merchant is suspended
+    /// * `Err(MarketplaceError::MerchantBanned)` if the merchant is banned
+    /// * `Err(MarketplaceError::ReservePoolNotEmpty)` if the reserve pool is not drained
     /// * `Err(MarketplaceError::DepositNotFound)` if no deposit exists
     /// * `Err(MarketplaceError::Unauthorized)` if caller is not the owner
     pub fn deregister_merchant(
@@ -4413,9 +4419,35 @@ impl MarketplaceContract {
             return Err(MarketplaceError::Unauthorized);
         }
 
-        // Check for open escrows (this would need to be integrated with escrow contract)
-        // For now, we assume no open escrows if status is not Closed
-        // In production, this should query the escrow contract
+        // A suspended or banned merchant must not be able to reclaim its
+        // registration deposit, and an already-closed entry has nothing left
+        // to deregister (its deposit, if any, was refunded on the first pass).
+        match merchant.status {
+            MerchantStatus::Closed => return Err(MarketplaceError::MerchantClosed),
+            MerchantStatus::Suspended => return Err(MarketplaceError::MerchantSuspended),
+            MerchantStatus::Banned => return Err(MarketplaceError::MerchantBanned),
+            MerchantStatus::Registered
+            | MerchantStatus::Verified
+            | MerchantStatus::Inactive
+            | MerchantStatus::Maintenance
+            | MerchantStatus::All => {}
+        }
+
+        // Refuse to walk away while escrows are still open: the funds belong
+        // to buyers and would be stranded by a deposit refund.
+        let pending_escrows = Self::get_active_escrow_count(env.clone(), merchant_id);
+        can_close_merchant(&env, merchant_id, pending_escrows)?;
+
+        // The reserve pool (if configured) must be fully drained and carry no
+        // outstanding liability, otherwise deleting the deposit token below
+        // would make the remaining balance unwithdrawable.
+        let reserve_key = DataKey::MerchantReservePool(merchant_id);
+        let has_reserve_pool = env.storage().persistent().has(&reserve_key);
+        if let Some(pool) = Self::get_merchant_reserve_pool(env.clone(), merchant_id) {
+            if pool.reserve_balance_stroops != 0 || pool.active_escrow_liability != 0 {
+                return Err(MarketplaceError::ReservePoolNotEmpty);
+            }
+        }
 
         // Retrieve deposit information
         let deposit_amount: Option<i128> = env
@@ -4511,18 +4543,34 @@ impl MarketplaceContract {
             .persistent()
             .set(&DataKey::Merchant(merchant_id), &merchant);
 
-        // Refund deposit to owner
-        use soroban_sdk::token;
-        let token_client = token::Client::new(&env, &token);
-        token_client.transfer(&env.current_contract_address(), &owner, &deposit);
-
-        // Clear deposit storage
+        // Checks-effects-interactions: release the name and clear every deposit
+        // key *before* the external token transfer so a reentrant call cannot
+        // observe a still-registered merchant or a second refundable deposit.
+        if let Some(indexed_id) = env
+            .storage()
+            .persistent()
+            .get::<_, u64>(&DataKey::MerchantName(merchant.name.clone()))
+        {
+            if indexed_id == merchant_id {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::MerchantName(merchant.name.clone()));
+            }
+        }
         env.storage()
             .persistent()
             .remove(&DataKey::MerchantDeposit(merchant_id));
         env.storage()
             .persistent()
             .remove(&DataKey::DepositToken(merchant_id));
+        if has_reserve_pool {
+            env.storage().persistent().remove(&reserve_key);
+        }
+
+        // Refund deposit to owner
+        use soroban_sdk::token;
+        let token_client = token::Client::new(&env, &token);
+        token_client.transfer(&env.current_contract_address(), &owner, &deposit);
 
         // Emit events
         env.events().publish(
@@ -6483,7 +6531,7 @@ mod error_code_uniqueness_tests {
     const DELEGATION_ERROR_RANGE: (u32, u32) = (3000, 3999);
     const MARKETPLACE_ERROR_RANGE: (u32, u32) = (4000, 5999);
 
-    fn marketplace_error_codes() -> [u32; 51] {
+    fn marketplace_error_codes() -> [u32; 52] {
         [
             MarketplaceError::AlreadyInitialized as u32,
             MarketplaceError::NotInitialized as u32,
@@ -6536,6 +6584,7 @@ mod error_code_uniqueness_tests {
             MarketplaceError::ReserveLocked as u32,
             MarketplaceError::OutOfStock as u32,
             MarketplaceError::BatchTooLarge as u32,
+            MarketplaceError::ReservePoolNotEmpty as u32,
         ]
     }
 
@@ -6962,6 +7011,129 @@ mod storefront_closure_tests {
                 .unwrap(),
             MarketplaceError::MerchantInactive
         );
+    }
+
+    fn register_for(ctx: &Ctx, owner: &Address, name: &str) -> u64 {
+        crate::testutil::register_merchant_with_deposit(
+            &ctx.env,
+            &ctx.client,
+            owner,
+            &RegisterParams {
+                name: String::from_str(&ctx.env, name),
+                description: String::from_str(&ctx.env, "desc"),
+                category: symbol_short!("tech"),
+                image_url: String::from_str(&ctx.env, "img.png"),
+                metadata: None,
+                metadata_uri: None,
+                required_verifications: 1,
+            },
+        )
+    }
+
+    #[test]
+    fn deregistration_is_refused_while_escrows_are_open() {
+        let ctx = setup();
+        let id = register(&ctx, "Dereg Busy Store");
+        ctx.client.report_escrow_opened(&ctx.admin, &id);
+
+        let err = ctx
+            .client
+            .try_deregister_merchant(&id, &ctx.owner)
+            .unwrap_err()
+            .unwrap();
+        assert_eq!(err, MarketplaceError::ActiveOrdersPending);
+        assert_eq!(
+            ctx.client.get_merchant(&id).status,
+            MerchantStatus::Registered
+        );
+        assert!(ctx.client.get_merchant_deposit(&id).is_some());
+
+        // Once the escrow settles the deregistration and refund go through.
+        ctx.client.report_escrow_settled(&ctx.admin, &id);
+        ctx.client.deregister_merchant(&id, &ctx.owner);
+        assert_eq!(ctx.client.get_merchant(&id).status, MerchantStatus::Closed);
+        assert!(ctx.client.get_merchant_deposit(&id).is_none());
+    }
+
+    #[test]
+    fn deregistration_is_refused_for_suspended_and_banned_merchants() {
+        let ctx = setup();
+
+        let suspended = register(&ctx, "Suspended Store");
+        ctx.client.suspend_merchant(&ctx.admin, &suspended);
+        assert_eq!(
+            ctx.client
+                .try_deregister_merchant(&suspended, &ctx.owner)
+                .unwrap_err()
+                .unwrap(),
+            MarketplaceError::MerchantSuspended
+        );
+        assert!(ctx.client.get_merchant_deposit(&suspended).is_some());
+
+        let banned_owner = Address::generate(&ctx.env);
+        let banned = register_for(&ctx, &banned_owner, "Banned Store");
+        ctx.client.ban_merchant(&ctx.admin, &banned);
+        assert_eq!(
+            ctx.client
+                .try_deregister_merchant(&banned, &banned_owner)
+                .unwrap_err()
+                .unwrap(),
+            MarketplaceError::MerchantBanned
+        );
+        assert!(ctx.client.get_merchant_deposit(&banned).is_some());
+    }
+
+    #[test]
+    fn deregistration_is_refused_while_reserve_pool_holds_funds() {
+        let ctx = setup();
+        let id = register(&ctx, "Reserve Store");
+        let (_, token) = ctx.client.get_merchant_deposit(&id).unwrap();
+
+        let token_client = soroban_sdk::token::StellarAssetClient::new(&ctx.env, &token);
+        token_client.mint(&ctx.owner, &5_000);
+        ctx.client.top_up_reserve(&ctx.owner, &id, &5_000);
+
+        assert_eq!(
+            ctx.client
+                .try_deregister_merchant(&id, &ctx.owner)
+                .unwrap_err()
+                .unwrap(),
+            MarketplaceError::ReservePoolNotEmpty
+        );
+        assert!(ctx.client.get_merchant_deposit(&id).is_some());
+
+        // Draining the pool clears the guard and the pool key is retired.
+        ctx.client.withdraw_reserve_pool(&ctx.owner, &id, &5_000);
+        ctx.client.deregister_merchant(&id, &ctx.owner);
+        assert_eq!(ctx.client.get_merchant(&id).status, MerchantStatus::Closed);
+        assert!(ctx.client.get_merchant_reserve_pool(&id).is_none());
+    }
+
+    #[test]
+    fn deregistration_frees_the_merchant_name() {
+        let ctx = setup();
+        let name = String::from_str(&ctx.env, "Reusable Name");
+        let id = register(&ctx, "Reusable Name");
+        assert!(!ctx.client.is_name_available(&name));
+
+        ctx.client.deregister_merchant(&id, &ctx.owner);
+        assert!(ctx.client.is_name_available(&name));
+        assert!(ctx.client.get_merchant_deposit(&id).is_none());
+        assert_eq!(ctx.client.get_merchant(&id).status, MerchantStatus::Closed);
+
+        // A second deregistration is a no-op failure, not a second refund.
+        assert_eq!(
+            ctx.client
+                .try_deregister_merchant(&id, &ctx.owner)
+                .unwrap_err()
+                .unwrap(),
+            MarketplaceError::MerchantClosed
+        );
+
+        // A fresh store may now claim the released name.
+        let new_owner = Address::generate(&ctx.env);
+        let new_id = register_for(&ctx, &new_owner, "Reusable Name");
+        assert_eq!(ctx.client.get_merchant(&new_id).name, name);
     }
 }
 
