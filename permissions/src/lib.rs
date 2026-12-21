@@ -16,9 +16,10 @@
 //!
 //! `PermissionError` keeps its historical status-code style by adding the
 //! allocation base (`2000`) to each legacy value (e.g. `ParentNotFound`
-//! moves from `404` to `2404`). The unit tests below enforce that every
-//! `PermissionError` discriminant is inside the contract's range and that
-//! the documented ranges are pairwise disjoint.
+//! moves from `404` to `2404`). Within the same block, `MultiSigError` owns
+//! `2601..=2607`. The unit tests below enforce that every `PermissionError`
+//! discriminant is inside the contract's range and that the documented ranges
+//! are pairwise disjoint.
 
 // Contract crates compile as no_std for release and wasm builds, but keep std
 // enabled during testing so dev-dependencies and test assertions operate normally.
@@ -26,15 +27,20 @@
 #![cfg_attr(not(test), no_std)]
 #![allow(clippy::too_many_arguments)]
 #![warn(missing_docs)]
+mod crypto;
+/// Multi-signature approval management (issue #687).
+pub mod multisig;
 mod recovery;
 mod recurring_quota;
-mod crypto;
-mod sponsorship;
+/// Gas fee sponsorship quota and deduction logic.
+pub mod sponsorship;
+pub use crypto::{
+    verify_passkey_signature, verify_passkey_signature_compressed,
+    verify_passkey_signature_flexible,
+};
+pub use multisig::{MultiSigConfig, MultiSigError, MultiSigProposal};
 pub use recurring_quota::RecurringQuotaConfig;
 pub use sponsorship::{GasSponsorshipQuota, SponsorshipDataKey, SponsorshipPolicy};
-pub use crypto::{
-    verify_passkey_signature, verify_passkey_signature_compressed, verify_passkey_signature_flexible,
-};
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address, BytesN,
@@ -7366,6 +7372,62 @@ impl PermissionsContract {
         }
 
         env.storage().persistent().set(&key, &stats);
+    }
+
+    // ── Multi-sig approval management (issue #687) ────────────────────────
+
+    /// Registers the signer set and threshold for `account`'s multi-sig
+    /// configuration. Requires `account`'s authorization and may only be
+    /// called once per account.
+    ///
+    /// Unrelated to [`Self::grant_multi_owner`], which governs the spending of
+    /// a delegated allowance.
+    pub fn init_multisig(
+        env: Env,
+        account: Address,
+        signers: Vec<Address>,
+        threshold: u32,
+    ) -> Result<(), MultiSigError> {
+        multisig::initialize(&env, account, signers, threshold)
+    }
+
+    /// Returns the multi-sig configuration of `account`.
+    pub fn get_multisig_config(
+        env: Env,
+        account: Address,
+    ) -> Result<MultiSigConfig, MultiSigError> {
+        multisig::get_config(&env, &account)
+    }
+
+    /// Opens a multi-sig proposal and returns its id. Requires the
+    /// authorization of `proposer`, who counts as the first approval.
+    pub fn propose_multisig(
+        env: Env,
+        account: Address,
+        proposer: Address,
+        payload_hash: BytesN<32>,
+    ) -> Result<u64, MultiSigError> {
+        multisig::propose(&env, account, proposer, payload_hash)
+    }
+
+    /// Approves a multi-sig proposal and returns whether the threshold has been
+    /// reached. Requires `signer`'s authorization.
+    pub fn approve_multisig(
+        env: Env,
+        account: Address,
+        signer: Address,
+        proposal_id: u64,
+    ) -> Result<bool, MultiSigError> {
+        multisig::approve(&env, account, signer, proposal_id)
+    }
+
+    /// Returns a multi-sig proposal of `account`.
+    pub fn get_multisig_proposal(
+        env: Env,
+        account: Address,
+        proposal_id: u64,
+    ) -> Result<MultiSigProposal, MultiSigError> {
+        multisig::get_proposal(&env, &account, proposal_id)
     }
 }
 
