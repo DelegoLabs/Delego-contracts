@@ -2739,6 +2739,73 @@ mod test {
     }
 
     #[test]
+    fn test_can_spend_multi_rejects_non_positive_amounts() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        let mut owners = Vec::<Address>::new(&env);
+        owners.push_back(owner_a.clone());
+        owners.push_back(owner_b.clone());
+
+        client.grant_multi_owner(
+            &owner_a, &owners, &delegate, &1000, &100, &merchants, &10000, &2,
+        );
+
+        let mut signers = Vec::<Address>::new(&env);
+        signers.push_back(owner_a.clone());
+        signers.push_back(owner_b);
+
+        for amount in [-1, 0] {
+            assert_eq!(
+                client.try_can_spend_multi(&owner_a, &delegate, &signers, &amount, &merchant),
+                Err(Ok(PermissionError::InvalidParam))
+            );
+        }
+    }
+
+    #[test]
+    fn test_execute_spend_multi_rejects_non_positive_amounts() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner_a = Address::generate(&env);
+        let owner_b = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        let mut owners = Vec::<Address>::new(&env);
+        owners.push_back(owner_a.clone());
+        owners.push_back(owner_b.clone());
+
+        client.grant_multi_owner(
+            &owner_a, &owners, &delegate, &1000, &100, &merchants, &10000, &2,
+        );
+
+        let mut signers = Vec::<Address>::new(&env);
+        signers.push_back(owner_a.clone());
+        signers.push_back(owner_b);
+
+        for amount in [-1, 0] {
+            assert_eq!(
+                client.try_execute_spend_multi(&owner_a, &delegate, &signers, &amount, &merchant),
+                Err(Ok(PermissionError::InvalidParam))
+            );
+            assert_eq!(client.get_multi_permission(&owner_a, &delegate).spent, 0);
+        }
+    }
+
+    #[test]
     fn test_execute_spend_multi_with_1_signature_fails() {
         let env = Env::default();
         env.mock_all_auths();
@@ -6810,5 +6877,4 @@ mod epoch_reset_and_ttl_tests {
         });
     }
 }
-
 
