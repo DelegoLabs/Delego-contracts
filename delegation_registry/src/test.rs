@@ -2922,6 +2922,86 @@ fn test_remove_spend_rate_limit_and_merchant_filter() {
     assert_eq!(client.get_merchant_spent(&id, &merchant), 0);
 }
 
+// ============================================================================
+// Issue #872: AgentDelegations paged index and V2 label collision guard
+// ============================================================================
+
+#[test]
+fn test_get_delegations_by_agent_paged_and_sweep() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let d1 = client.create_delegation(
+        &owner,
+        &agent_id,
+        &permissions_contract,
+        &Symbol::new(&env, "Ag1"),
+        &100,
+    );
+    let d2 = client.create_delegation(
+        &owner,
+        &agent_id,
+        &permissions_contract,
+        &Symbol::new(&env, "Ag2"),
+        &500,
+    );
+    let d3 = client.create_delegation(
+        &owner,
+        &agent_id,
+        &permissions_contract,
+        &Symbol::new(&env, "Ag3"),
+        &500,
+    );
+
+    let page1 = client.get_delegations_by_agent_paged(&agent_id, &0, &2);
+    assert_eq!(page1.total, 3);
+    assert_eq!(page1.items.len(), 2);
+    assert_eq!(page1.items.get(0).unwrap().id, d1);
+    assert_eq!(page1.items.get(1).unwrap().id, d2);
+    assert_eq!(page1.next_offset, Some(2));
+
+    let page2 = client.get_delegations_by_agent_paged(&agent_id, &2, &2);
+    assert_eq!(page2.total, 3);
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items.get(0).unwrap().id, d3);
+    assert_eq!(page2.next_offset, None);
+
+    // Sweeping d1 removes it from AgentDelegations index
+    env.ledger().set_sequence_number(200);
+    let mut to_sweep = soroban_sdk::Vec::new(&env);
+    to_sweep.push_back(d1);
+    client.sweep_expired(&to_sweep);
+
+    let after_sweep = client.get_delegations_by_agent_paged(&agent_id, &0, &10);
+    assert_eq!(after_sweep.total, 2);
+    assert_eq!(after_sweep.items.get(0).unwrap().id, d2);
+    assert_eq!(after_sweep.items.get(1).unwrap().id, d3);
+}
+
+#[test]
+fn test_write_delegation_v2_prevents_older_clobbering_newer() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let shared_label = Symbol::new(&env, "SharedLabel");
+    let old_id =
+        client.create_delegation(&owner, &agent_id, &permissions_contract, &shared_label, &500);
+    let new_id =
+        client.create_delegation(&owner, &agent_id, &permissions_contract, &shared_label, &800);
+
+    // V2 index points to the newer delegation
+    let indexed = client.get_delegation_by_owner_label(&owner, &shared_label);
+    assert_eq!(indexed.id, new_id);
+
+    // Mutating the older delegation (pause + revoke) must not clobber the newer V2 entry
+    client.pause_delegation(&old_id);
+    client.revoke_delegation(&old_id);
+
+    let indexed_after = client.get_delegation_by_owner_label(&owner, &shared_label);
+    assert_eq!(indexed_after.id, new_id);
+    assert_eq!(indexed_after.status, DelegationStatus::Active);
+}
+
 // ── Keeper Bounty Heartbeat Incentive Tests ────────────────────────────────────
 // NOTE: These tests use `setup_with_token` and treat `KeeperBountyStatus` as a
 // Result — both are pre-existing issues. Gated until the API stabilises.
