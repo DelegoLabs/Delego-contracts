@@ -1252,6 +1252,9 @@ pub const MIN_REVIEW_RATING: u32 = 20;
 /// Maximum accepted review rating: 5.0 stars mapped to 100 (issue #584).
 pub const MAX_REVIEW_RATING: u32 = 100;
 
+const BPS_PER_REVIEW_POINT: u32 = BPS_SCALE as u32 / MAX_REVIEW_RATING;
+const BPS_PER_STAR: u32 = BPS_SCALE as u32 / MAX_RATING;
+
 /// Validates that a review rating lies within `20..=100` (1.0 to 5.0 stars).
 ///
 /// # Errors
@@ -1627,11 +1630,12 @@ impl ReputationContract {
 
         Self::record_review_ledger(&env, &rater, &entity);
 
-        record.rating = Some(rating);
+        let rating_bps = rating * BPS_PER_REVIEW_POINT;
+        record.rating = Some(rating_bps);
         env.storage().persistent().set(&record_key, &record);
 
         // Periodic snapshot checkpointing (issue #589).
-        snapshot::record_review(&env, &entity, rating);
+        snapshot::record_review(&env, &entity, rating_bps);
 
         Self::recompute_score(&env, &entity)?;
 
@@ -1753,13 +1757,14 @@ impl ReputationContract {
             }
         }
 
+        let rating_bps = rating * BPS_PER_REVIEW_POINT;
         let tx_record = TransactionRecord {
             escrow_id: proof.escrow_id,
             entity: entity.clone(),
             counterparty: rater.clone(),
             amount: escrow.amount,
             outcome: TransactionOutcome::Released,
-            rating: Some(rating),
+            rating: Some(rating_bps),
             recorded_at: env.ledger().timestamp(),
         };
         env.storage().persistent().set(&record_key, &tx_record);
@@ -1822,6 +1827,7 @@ impl ReputationContract {
             env.storage().persistent().set(&rated_key, &rated);
         }
 
+        snapshot::record_review(&env, &entity, rating_bps);
         match history_len_before {
             Some(len_before) => Self::apply_incremental_score_update(&env, &entity, len_before)?,
             None => Self::recompute_score(&env, &entity)?,
@@ -4533,12 +4539,14 @@ impl ReputationContract {
         Self::store_review_commitment(
             &env,
             reviewer,
-            merchant,
+            merchant.clone(),
             order_id,
             rating,
             content_hash,
             true,
-        )
+        )?;
+        snapshot::record_review(&env, &merchant, rating * BPS_PER_STAR);
+        Ok(())
     }
 
     // --- Review appeals (issue #583) ---
