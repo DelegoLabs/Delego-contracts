@@ -2971,6 +2971,15 @@ pub enum EscrowError {
     SubItemAlreadyResolved = 502,
     /// The oracle contract invocation failed.
     OracleInvocationFailed = 503,
+    /// The evidence submitter is neither the escrow's buyer nor its seller.
+    NotADisputeParty = 631,
+    /// The dispute resolution deadline has passed; evidence can no longer be
+    /// submitted.
+    DisputeDeadlineExpired = 632,
+    /// The submitter has reached the per-party evidence digest limit.
+    EvidenceDigestLimitExceeded = 633,
+    /// The submitted evidence digest was already recorded by this party.
+    DuplicateEvidenceDigest = 634,
 }
 
 pub fn execute_atomic_operation<F, T>(env: &Env, f: F) -> Result<T, EscrowError>
@@ -3222,6 +3231,10 @@ impl_escrow_error_try_from! {
     501 => EscrowNotEligibleForRescue,
     502 => SubItemAlreadyResolved,
     503 => OracleInvocationFailed,
+    631 => NotADisputeParty,
+    632 => DisputeDeadlineExpired,
+    633 => EvidenceDigestLimitExceeded,
+    634 => DuplicateEvidenceDigest,
 }
 
 impl TryFrom<&soroban_sdk::Error> for EscrowError {

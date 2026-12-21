@@ -382,63 +382,63 @@ pub enum MarketplaceError {
     /// Price timestamp is older than the allowed staleness threshold or from the future.
     StaleOraclePrice = 5030,
     /// Insufficient registration deposit provided
-    InsufficientDeposit = 4022,
+    InsufficientDeposit = 5041,
     /// Cannot refund deposit while merchant has open escrows
-    HasOpenEscrows = 4023,
+    HasOpenEscrows = 5042,
     /// Deposit already refunded or does not exist
-    DepositNotFound = 4024,
+    DepositNotFound = 5043,
     /// No appeal bond found for this merchant.
-    AppealNotFound = 4025,
+    AppealNotFound = 5044,
     /// Appeal has already been resolved and cannot be resolved again.
-    AppealAlreadyResolved = 4026,
+    AppealAlreadyResolved = 5045,
     /// The treasury address for slashed bonds has not been configured.
-    TreasuryNotSet = 4027,
+    TreasuryNotSet = 5046,
     /// The token used for appeal bonds has not been configured.
-    AppealBondTokenNotSet = 4028,
+    AppealBondTokenNotSet = 5047,
     /// The merchant storefront is inactive (winding down / deactivated).
-    MerchantInactive = 4029,
+    MerchantInactive = 5048,
     /// Merchant must be in Suspended status to file an appeal.
-    MerchantNotSuspended = 4030,
+    MerchantNotSuspended = 5049,
     /// A pending (Pending) appeal bond already exists for this merchant.
-    AppealAlreadyPending = 4031,
+    AppealAlreadyPending = 5050,
     /// Bond amount must be greater than zero.
-    ZeroBondAmount = 4032,
+    ZeroBondAmount = 5051,
     /// Category proposal not found.
-    CategoryProposalNotFound = 4033,
+    CategoryProposalNotFound = 5052,
     /// Category proposal expired.
-    CategoryProposalExpired = 4034,
+    CategoryProposalExpired = 5053,
     /// Category already voted.
-    CategoryAlreadyVoted = 4035,
+    CategoryAlreadyVoted = 5054,
     /// Merchant not verified for this operation.
-    MerchantNotVerified = 4036,
+    MerchantNotVerified = 5055,
     /// Active orders pending while attempting closure.
-    ActiveOrdersPending = 4037,
+    ActiveOrdersPending = 5056,
     /// SKU inventory not found.
-    SkuNotFound = 4038,
+    SkuNotFound = 5057,
     /// A maintenance window is already active for this merchant.
-    MaintenanceActive = 4039,
+    MaintenanceActive = 5058,
     /// Invalid maintenance window configuration.
-    InvalidMaintenanceWindow = 4040,
+    InvalidMaintenanceWindow = 5059,
     /// Insufficient stock available for the requested quantity.
-    InsufficientStock = 4041,
+    InsufficientStock = 5060,
     /// Invalid SKU ID format or parameters.
-    InvalidSku = 4042,
+    InvalidSku = 5061,
     /// Treasury split configuration has not been set.
-    TreasurySplitNotConfigured = 4044,
+    TreasurySplitNotConfigured = 5062,
     /// Treasury split basis points do not sum to exactly 10,000.
-    InvalidTreasurySplit = 4045,
+    InvalidTreasurySplit = 5063,
     /// Liquidation reserve not found for the given order.
-    ReserveNotFound = 4046,
+    ReserveNotFound = 5064,
     /// Liquidation reserve is still locked until its maturity ledger.
-    ReserveLocked = 4047,
+    ReserveLocked = 5065,
     /// The requested SKU quantity exceeds available stock.
-    OutOfStock = 4049,
+    OutOfStock = 5066,
     /// Batch exceeds the maximum allowed listing count.
-    BatchTooLarge = 4048,
+    BatchTooLarge = 5067,
     /// No [`CancellationPenaltyConfig`] has been set by the admin yet.
-    CancellationPenaltyMissing = 4050,
+    CancellationPenaltyMissing = 5068,
     /// Storefront metadata updates are blocked while the merchant is suspended.
-    MerchantSuspended = 4051,
+    MerchantSuspended = 5069,
     /// No dispute reserve pool has been configured for this merchant (issue #509).
     ReservePoolNotFound = 5031,
     /// Merchant's reserve balance does not cover the active escrow liability
@@ -6427,20 +6427,37 @@ impl MarketplaceContract {
     /// Refresh the storage TTL of a listing (and its SKU record / merchant
     /// listing index when present) so it is not evicted (issue #477).
     /// Permissionless: intended for indexers and frontends.
+    ///
+    /// Supports both listings registered in bulk via
+    /// [`batch_register_listings`] (`DataKey::ListingRecord`) and individual
+    /// SKUs registered via [`register_sku`] (`DataKey::SkuRecord`).
     pub fn bump_listing_ttl(
         env: Env,
         merchant_id: u64,
         sku_id: Symbol,
     ) -> Result<ListingStorageMetadata, MarketplaceError> {
         catalog::bump_listing_ttl(&env, merchant_id, &sku_id);
-        let listing = catalog::get_listing(env.clone(), merchant_id, sku_id)?;
+        // Prefer the bulk-listing record; fall back to an individually
+        // registered SKU record (issue #555) when no listing entry exists.
+        let (price_stroops, stock) =
+            match catalog::get_listing(env.clone(), merchant_id, sku_id.clone()) {
+                Ok(listing) => (
+                    listing.price,
+                    u32::try_from(listing.available_stock).unwrap_or(u32::MAX),
+                ),
+                Err(MarketplaceError::SkuNotFound) => {
+                    let sku = catalog::get_sku_record(env.clone(), merchant_id, sku_id)?;
+                    (sku.price, sku.available_quantity)
+                }
+                Err(other) => return Err(other),
+            };
         let merchant = Self::get_merchant(env.clone(), merchant_id)?
             .owner
             .ok_or(MarketplaceError::MerchantNotFound)?;
         Ok(ListingStorageMetadata {
             merchant,
-            price_stroops: listing.price,
-            stock: u32::try_from(listing.available_stock).unwrap_or(u32::MAX),
+            price_stroops,
+            stock,
             last_bumped_ledger: env.ledger().sequence(),
         })
     }
@@ -7344,6 +7361,46 @@ mod listing_ttl_tests {
         });
         assert_eq!(ttl, LISTING_BUMP_LEDGERS);
     }
+
+    #[test]
+    fn bump_listing_ttl_supports_sku_records() {
+        let ctx = setup();
+        // Register an individual SKU via `register_sku`; this writes a
+        // `DataKey::SkuRecord` rather than a `DataKey::ListingRecord`.
+        let sku = Symbol::new(&ctx.env, "sku_only");
+        ctx.client.register_sku(
+            &ctx.owner,
+            &ctx.merchant_id,
+            &sku,
+            &250i128,
+            &Address::generate(&ctx.env),
+            &7u32,
+        );
+
+        advance(
+            &ctx.env,
+            LISTING_BUMP_LEDGERS - LISTING_THRESHOLD_LEDGERS + 1,
+        );
+        let meta = ctx.client.bump_listing_ttl(&ctx.merchant_id, &sku);
+        assert_eq!(meta.merchant, ctx.owner);
+        assert_eq!(meta.price_stroops, 250);
+        assert_eq!(meta.stock, 7);
+        assert_eq!(meta.last_bumped_ledger, ctx.env.ledger().sequence());
+
+        // The SKU record's TTL was refreshed by the call.
+        let ttl = ctx.env.as_contract(&ctx.id, || {
+            ctx.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::SkuRecord(ctx.merchant_id, sku.clone()))
+        });
+        assert_eq!(ttl, LISTING_BUMP_LEDGERS);
+
+        // Bulk-registered listings still resolve through the same entry point.
+        let listing_meta = ctx.client.bump_listing_ttl(&ctx.merchant_id, &ctx.sku);
+        assert_eq!(listing_meta.price_stroops, 1_000);
+        assert_eq!(listing_meta.stock, 5);
+    }
 }
 
 #[cfg(test)]
@@ -7643,7 +7700,7 @@ mod reputation_cross_contract_tests {
             &owner,
             &RegisterParams {
                 name: String::from_str(&env, "Cross-contract Merchant"),
-                description: String::from_str(&env, ""),
+                description: String::from_str(&env, "Cross-contract reputation merchant"),
                 category: Symbol::new(&env, "general"),
                 image_url: String::from_str(&env, ""),
                 metadata: None,

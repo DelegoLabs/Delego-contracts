@@ -88,6 +88,9 @@ impl TestEnv {
             soroban_sdk::token::StellarAssetClient::new(&env, &token_contract_id);
         token_admin_client.mint(&buyer, &10000);
 
+        let min_amount = 100i128;
+        let max_amount = 10000i128;
+
         let config = EscrowConfig {
             admin: admin.clone(),
             fee_bps, // parameterized; 0 keeps legacy assertions intact
@@ -986,6 +989,7 @@ proptest! {
         let t = TestEnv::setup_with_fee(FUZZ_FEE_BPS);
         let escrow = EscrowContractClient::new(&t.env, &t.escrow_contract_id);
         let token = soroban_sdk::token::Client::new(&t.env, &t.token_contract_id);
+        let asset_admin = soroban_sdk::token::StellarAssetClient::new(&t.env, &t.token_contract_id);
         let mut current: Option<u64> = None;
         let mut next_order = 1u32;
         let mut total_minted: i128 = 10_000;
