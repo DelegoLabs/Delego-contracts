@@ -4133,6 +4133,59 @@ fn test_merchant_filter_requires_owner_auth() {
 // ── Sub-account lifecycle guards (issue #698) ─────────────────────────────
 
 #[test]
+fn migrated_v1_parent_supports_sub_account_creation_and_reactivation() {
+    let (env, client, _, owner, _, _) = setup();
+    env.mock_all_auths();
+    let legacy = crate::DelegationRecordV1 {
+        owner: owner.clone(),
+        agent: Address::generate(&env),
+        expires_at_ledger: env.ledger().sequence() + 100,
+        revoked: false,
+    };
+    env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .set(&DataKey::DelegationV1(owner.clone()), &legacy);
+        env.storage().persistent().set(
+            &DataKey::UserDelegations(owner.clone()),
+            &soroban_sdk::vec![&env, 1u64],
+        );
+        env.storage().instance().set(&DataKey::NextId, &2u64);
+    });
+    let id = 1;
+    let sub = client.create_sub_account(
+        &owner,
+        &id,
+        &Address::generate(&env),
+        &symbol_short!("micro"),
+    );
+    assert!(client.deactivate_sub_account(&owner, &sub));
+    assert!(client.reactivate_sub_account(&owner, &sub));
+}
+
+#[test]
+fn session_bounds_are_ordered_and_inclusive() {
+    let (env, client, _, _, _, _) = setup();
+    env.ledger().set_sequence_number(10);
+    let mut bounds = EphemeralSessionBounds {
+        start_ledger: 11,
+        expiry_ledger: 10,
+        max_spending_limit: 50,
+    };
+    assert_eq!(
+        client.try_validate_session(&bounds),
+        Err(Ok(DelegationError::InvalidParam))
+    );
+    assert_eq!(
+        client.try_validate_session_dual(&bounds, &0),
+        Err(Ok(DelegationError::InvalidParam))
+    );
+    bounds.start_ledger = 10;
+    assert!(client.validate_session(&bounds));
+    assert!(client.validate_session_dual(&bounds, &0).0);
+}
+
+#[test]
 fn test_create_sub_account_stores_distinct_address() {
     let (env, client, _, owner, agent_id, permissions_contract) = setup();
     env.mock_all_auths();
@@ -4140,6 +4193,13 @@ fn test_create_sub_account_stores_distinct_address() {
     let label = Symbol::new(&env, "Sub_Parent");
     let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
 
+    for strkey in [ZERO_ACCOUNT_STRKEY, ZERO_CONTRACT_STRKEY] {
+        let zero = Address::from_str(&env, strkey);
+        assert_eq!(
+            client.try_create_sub_account(&owner, &id, &zero, &symbol_short!("micro")),
+            Err(Ok(DelegationError::InvalidParam))
+        );
+    }
     let sub_address = Address::generate(&env);
     let sub_id = client.create_sub_account(&owner, &id, &sub_address, &symbol_short!("micro"));
 

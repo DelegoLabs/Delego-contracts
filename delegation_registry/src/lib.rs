@@ -1963,6 +1963,22 @@ impl DelegationRegistry {
         None
     }
 
+    // A legacy owner-keyed record can only be migrated under an id already
+    // associated with that owner. Never bind it to a caller-chosen id.
+    fn sub_account_parent(env: &Env, owner: &Address, id: u64) -> Option<DelegationRecord> {
+        Self::load_delegation_by_id(env, id).or_else(|| {
+            let ids: Vec<u64> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::UserDelegations(owner.clone()))?;
+            if ids.len() == 1 && ids.first() == Some(id) {
+                Self::load_delegation(env, id, owner)
+            } else {
+                None
+            }
+        })
+    }
+
     /// Returns the current version for a delegation.
     pub fn get_delegation_version(env: Env, delegation_id: u64) -> u32 {
         env.storage()
@@ -3019,10 +3035,7 @@ impl DelegationRegistry {
         owner.require_auth();
 
         // Verify the delegation exists and belongs to the owner
-        let delegation: DelegationRecord = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Delegation(delegation_id))
+        let delegation = Self::sub_account_parent(&env, &owner, delegation_id)
             .ok_or(DelegationError::NotFound)?;
 
         if delegation.owner != owner {
@@ -3039,7 +3052,10 @@ impl DelegationRegistry {
         }
 
         // The sub-account address must be a distinct, unclaimed address.
-        if sub_account_address == owner || sub_account_address == env.current_contract_address() {
+        if is_zero_address(&env, &sub_account_address)
+            || sub_account_address == owner
+            || sub_account_address == env.current_contract_address()
+        {
             return Err(DelegationError::InvalidParam);
         }
         let address_index_key = DataKey::SubAccountAddress(sub_account_address.clone());
@@ -3206,10 +3222,7 @@ impl DelegationRegistry {
         }
 
         // Verify the associated delegation is still valid
-        let delegation: DelegationRecord = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Delegation(record.delegation_id))
+        let delegation = Self::sub_account_parent(&env, &owner, record.delegation_id)
             .ok_or(DelegationError::NotFound)?;
 
         if delegation.status == DelegationStatus::Revoked
@@ -3804,6 +3817,9 @@ impl DelegationRegistry {
         env: Env,
         bounds: EphemeralSessionBounds,
     ) -> Result<bool, DelegationError> {
+        if bounds.start_ledger > bounds.expiry_ledger {
+            return Err(DelegationError::InvalidParam);
+        }
         let current_ledger = env.ledger().sequence();
         if current_ledger > bounds.expiry_ledger {
             env.events().publish(
