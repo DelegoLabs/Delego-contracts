@@ -3419,6 +3419,53 @@ fn setup_review_commitment(
 }
 
 #[test]
+fn direct_commitments_require_admin_and_an_eligible_merchant() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let reviewer = Address::generate(&env);
+    let merchant = Address::generate(&env);
+    let hash = BytesN::from_array(&env, &[0; 32]);
+    assert_eq!(
+        client.try_record_review(&reviewer, &reviewer, &1, &100, &hash, &true),
+        Err(Ok(ReputationError::InvalidParam))
+    );
+    client.freeze_entity(&admin, &merchant);
+    assert_eq!(
+        client.try_record_review(&reviewer, &merchant, &1, &100, &hash, &true),
+        Err(Ok(ReputationError::EntityFrozen))
+    );
+    let other = Address::generate(&env);
+    for verified in [true, false] {
+        let args = (
+            reviewer.clone(),
+            other.clone(),
+            1u64,
+            100u32,
+            hash.clone(),
+            verified,
+        );
+        env.mock_auths(&[soroban_sdk::testutils::MockAuth {
+            address: &reviewer,
+            invoke: &soroban_sdk::testutils::MockAuthInvoke {
+                contract: &client.address,
+                fn_name: "record_review",
+                args: args.into_val(&env),
+                sub_invokes: &[],
+            },
+        }]);
+        assert!(client
+            .try_record_review(&reviewer, &other, &1, &100, &hash, &verified)
+            .is_err());
+    }
+    env.as_contract(&client.address, || {
+        assert!(!env
+            .storage()
+            .persistent()
+            .has(&DataKey::ReviewCommitment(1)))
+    });
+}
+
+#[test]
 fn review_commitment_is_stored_as_struct_and_duplicates_are_rejected() {
     let env = Env::default();
     let (client, contract_id, escrow_contract, buyer, seller) = setup_review_commitment(&env);
