@@ -561,6 +561,22 @@ pub struct EphemeralSessionBounds {
     pub max_spending_limit: i128,
 }
 
+/// Emitted when an owner renews an active or paused delegation (issue #871).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DelegationRenewedEvent {
+    /// Unique delegation identifier.
+    pub delegation_id: u64,
+    /// Owner address authorizing the renewal.
+    pub owner: Address,
+    /// Previous expiration ledger sequence.
+    pub old_expires_at_ledger: u32,
+    /// New expiration ledger sequence.
+    pub new_expires_at_ledger: u32,
+    /// Updated record version after renewal.
+    pub version: u32,
+}
+
 /// Emitted when a sliding-window spend rate limit is configured for a
 /// delegation (issue #494).
 #[contracttype]
@@ -687,6 +703,8 @@ pub enum DataKey {
     Snapshot(u64, u32),
     /// Delegation ids associated with an owner.
     UserDelegations(Address),
+    /// Delegation ids associated with an agent identifier (issue #872).
+    AgentDelegations(BytesN<32>),
     /// Current version for a delegation.
     DelegationVersion(u64),
     /// Version history for a delegation.
@@ -1103,6 +1121,7 @@ impl DelegationRegistry {
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+        Self::add_to_agent_delegations(&env, &record.agent_id, id);
 
         Self::store_snapshot(&env, id, &record);
         env.storage().persistent().remove(&v1_key);
@@ -1256,6 +1275,7 @@ impl DelegationRegistry {
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+        Self::add_to_agent_delegations(&env, &agent_id, id);
 
         // Bump the instance TTL to keep the contract alive.
         env.storage()
@@ -1316,6 +1336,60 @@ impl DelegationRegistry {
         );
 
         Ok(true)
+    }
+
+    /// Extends `expires_at_ledger` on an active or paused delegation in place,
+    /// preserving sub-accounts, rate limits, keepers, and version history.
+    pub fn renew_delegation(
+        env: Env,
+        delegation_id: u64,
+        additional_ttl_ledgers: u32,
+    ) -> Result<u32, DelegationError> {
+        let mut record = Self::load_delegation_by_id(&env, delegation_id)
+            .ok_or(DelegationError::NotFound)?;
+
+        record.owner.require_auth();
+
+        if record.status != DelegationStatus::Active && record.status != DelegationStatus::Paused {
+            return Err(DelegationError::NotActive);
+        }
+
+        if env.ledger().sequence() >= record.expires_at_ledger {
+            return Err(DelegationError::Expired);
+        }
+
+        if additional_ttl_ledgers == 0 {
+            return Err(DelegationError::InvalidTtl);
+        }
+
+        let old_expires_at_ledger = record.expires_at_ledger;
+        let new_expires_at_ledger = old_expires_at_ledger
+            .checked_add(additional_ttl_ledgers)
+            .ok_or(DelegationError::ArithmeticOverflow)?;
+
+        record.expires_at_ledger = new_expires_at_ledger;
+        record.version = Self::increment_version(&env, delegation_id);
+        record.updated_at = env.ledger().timestamp();
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Delegation(delegation_id), &record);
+        Self::write_delegation_v2(&env, &record);
+        Self::store_snapshot(&env, delegation_id, &record);
+        Self::bump_delegation(&env, delegation_id, &record.owner);
+
+        env.events().publish(
+            (EVENT_TOPIC_CONTRACT, symbol_short!("renewed"), delegation_id),
+            DelegationRenewedEvent {
+                delegation_id,
+                owner: record.owner.clone(),
+                old_expires_at_ledger,
+                new_expires_at_ledger,
+                version: record.version,
+            },
+        );
+
+        Ok(new_expires_at_ledger)
     }
 
     /// Resumes a paused delegation.
@@ -1980,6 +2054,43 @@ impl DelegationRegistry {
         records
     }
 
+    /// Returns a page of delegations associated with `agent_id` using the
+    /// `DataKey::AgentDelegations` index in O(page_size) reads (issue #872).
+    pub fn get_delegations_by_agent_paged(
+        env: Env,
+        agent_id: BytesN<32>,
+        offset: u32,
+        limit: u32,
+    ) -> DelegationPage {
+        let agent_dels: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::AgentDelegations(agent_id))
+            .unwrap_or(Vec::new(&env));
+
+        let total = agent_dels.len();
+        let limit = limit.min(Self::MAX_PAGE_LIMIT);
+        let offset = offset.min(total);
+
+        let mut items = Vec::new(&env);
+        let end = offset.saturating_add(limit).min(total);
+        let mut i = offset;
+        while i < end {
+            let id = agent_dels.get(i).unwrap();
+            if let Some(record) = Self::load_delegation_by_id(&env, id) {
+                items.push_back(record);
+            }
+            i += 1;
+        }
+
+        let next_offset = if end < total { Some(end) } else { None };
+        DelegationPage {
+            items,
+            total,
+            next_offset,
+        }
+    }
+
     /// Returns every delegation owned by `owner` whose stored status is
     /// `Active` and whose `expires_at_ledger` has not yet been reached.
     ///
@@ -2252,6 +2363,29 @@ impl DelegationRegistry {
             .get(&DataKey::SpendRateLimit(delegation_id))
     }
 
+    /// Removes the configured sliding-window spend rate limit for a delegation.
+    /// Requires authorization from the delegation owner.
+    pub fn remove_spend_rate_limit(env: Env, delegation_id: u64) -> Result<(), DelegationError> {
+        let record =
+            Self::load_delegation_by_id(&env, delegation_id).ok_or(DelegationError::NotFound)?;
+        record.owner.require_auth();
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::SpendRateLimit(delegation_id));
+
+        env.events().publish(
+            (
+                EVENT_TOPIC_CONTRACT,
+                symbol_short!("rate_clr"),
+                delegation_id,
+            ),
+            delegation_id,
+        );
+
+        Ok(())
+    }
+
     /// Checks a proposed spend against the delegation's sliding-window spend
     /// velocity limit and, if it fits, records it atomically (issue #494).
     ///
@@ -2397,6 +2531,7 @@ impl DelegationRegistry {
                     Self::store_snapshot(&env, id, &record);
 
                     Self::remove_auxiliary_config_keys(&env, id);
+                    Self::remove_from_agent_delegations(&env, &record.agent_id, id);
 
                     // Topics: (contract, action, entity_id) — entity_id is the delegation id.
                     env.events().publish(
@@ -2469,6 +2604,7 @@ impl DelegationRegistry {
                     rent_reclaimed += (entries_removed as i128) * RENT_RECLAIMED_PER_ENTRY_STROOPS;
 
                     Self::remove_from_user_delegations(&env, &record.owner, id);
+                    Self::remove_from_agent_delegations(&env, &record.agent_id, id);
 
                     // Topics: (contract, action, entity_id) — entity_id is the delegation id.
                     env.events().publish(
@@ -2613,6 +2749,50 @@ impl DelegationRegistry {
         // Always keep the index key (even when empty) so read paths that bump
         // its TTL (e.g. `get_delegation`) never hit a missing entry.
         env.storage().persistent().set(&key, &kept);
+    }
+
+    /// Appends `delegation_id` to `DataKey::AgentDelegations(agent_id)`.
+    fn add_to_agent_delegations(env: &Env, agent_id: &BytesN<32>, delegation_id: u64) {
+        let key = DataKey::AgentDelegations(agent_id.clone());
+        let mut ids: Vec<u64> = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(Vec::new(env));
+        if !ids.contains(delegation_id) {
+            ids.push_back(delegation_id);
+        }
+        env.storage().persistent().set(&key, &ids);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
+    /// Removes `delegation_id` from `DataKey::AgentDelegations(agent_id)`.
+    fn remove_from_agent_delegations(env: &Env, agent_id: &BytesN<32>, delegation_id: u64) {
+        let key = DataKey::AgentDelegations(agent_id.clone());
+        let ids: Vec<u64> = match env.storage().persistent().get(&key) {
+            Some(ids) => ids,
+            None => return,
+        };
+        let mut kept = Vec::new(env);
+        for stored_id in ids.iter() {
+            if stored_id != delegation_id {
+                kept.push_back(stored_id);
+            }
+        }
+        if kept.is_empty() {
+            env.storage().persistent().remove(&key);
+        } else {
+            env.storage().persistent().set(&key, &kept);
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_BUMP_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
     }
 
     /// Returns all delegations owned by `owner` that are currently expired.
@@ -3447,8 +3627,16 @@ impl DelegationRegistry {
     }
 
     /// Persists `record` under the V2 schema key and stamps the schema version.
+    ///
+    /// Guards against label collisions: an older delegation ID must never
+    /// overwrite a newer delegation sharing `(owner, label)`.
     fn write_delegation_v2(env: &Env, record: &DelegationRecord) {
         let key = DataKey::DelegationV2(record.owner.clone(), record.label.clone());
+        if let Some(existing) = env.storage().persistent().get::<_, DelegationRecord>(&key) {
+            if existing.id > record.id {
+                return;
+            }
+        }
         env.storage().persistent().set(&key, record);
         env.storage().persistent().extend_ttl(
             &key,
@@ -3714,6 +3902,40 @@ impl DelegationRegistry {
         env.storage()
             .persistent()
             .get(&DataKey::MerchantFilter(delegation_id))
+    }
+
+    /// Removes the configured merchant filter and all associated `MerchantSpent`
+    /// entries for `delegation_id`. Requires authorization from the delegation owner.
+    pub fn remove_merchant_filter(env: Env, delegation_id: u64) -> Result<(), DelegationError> {
+        let record =
+            Self::load_delegation_by_id(&env, delegation_id).ok_or(DelegationError::NotFound)?;
+        record.owner.require_auth();
+
+        if let Some(filter) = env
+            .storage()
+            .persistent()
+            .get::<_, DelegationMerchantFilter>(&DataKey::MerchantFilter(delegation_id))
+        {
+            for merchant in filter.allowed_merchants.iter() {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::MerchantSpent(delegation_id, merchant));
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::MerchantFilter(delegation_id));
+        }
+
+        env.events().publish(
+            (
+                EVENT_TOPIC_CONTRACT,
+                symbol_short!("merch_clr"),
+                delegation_id,
+            ),
+            delegation_id,
+        );
+
+        Ok(())
     }
 
     /// Returns the cumulative stroops already spent by `delegation_id` with
