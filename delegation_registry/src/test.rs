@@ -1997,6 +1997,63 @@ fn test_admin_transfer_emits_propose_and_transfer_events() {
 }
 
 #[test]
+fn test_get_proposed_admin_returns_pending_proposal() {
+    let (env, client, _, _, _, _) = setup();
+    env.mock_all_auths();
+
+    assert_eq!(client.get_proposed_admin(), None);
+    let successor = Address::generate(&env);
+    client.propose_admin(&successor);
+    assert_eq!(client.get_proposed_admin(), Some(successor));
+}
+
+#[test]
+fn test_cancel_admin_proposal_clears_pending_proposal() {
+    let (env, client, _, _, _, _) = setup();
+    env.mock_all_auths();
+
+    let successor = Address::generate(&env);
+    client.propose_admin(&successor);
+    assert!(client.cancel_admin_proposal());
+    assert_eq!(client.get_proposed_admin(), None);
+    assert_eq!(
+        client.try_accept_admin(),
+        Err(Ok(DelegationError::NoPendingAdmin))
+    );
+
+    let events = env.events().all();
+    assert!(events.iter().any(|(_, topics, _)| {
+        let t: soroban_sdk::Vec<soroban_sdk::Val> = topics;
+        t.len() >= 2
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).ok()
+                == Some(symbol_short!("adm_cncl"))
+    }));
+}
+
+#[test]
+fn test_cancel_admin_proposal_without_proposal_returns_error() {
+    let (env, client, _, _, _, _) = setup();
+    env.mock_all_auths();
+
+    assert_eq!(
+        client.try_cancel_admin_proposal(),
+        Err(Ok(DelegationError::NoPendingAdmin))
+    );
+}
+
+#[test]
+fn test_propose_admin_rejects_current_admin() {
+    let (env, client, admin, _, _, _) = setup();
+    env.mock_all_auths();
+
+    assert_eq!(
+        client.try_propose_admin(&admin),
+        Err(Ok(DelegationError::InvalidParam))
+    );
+    assert_eq!(client.get_proposed_admin(), None);
+}
+
+#[test]
 fn test_create_delegation_zero_ttl_rejected() {
     let (env, client, _, owner, agent_id, permissions_contract) = setup();
     env.mock_all_auths();

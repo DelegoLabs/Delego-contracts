@@ -488,6 +488,18 @@ pub struct AdminProposedEvent {
     pub timestamp: u64,
 }
 
+/// Emitted when a pending admin proposal is cancelled by the current admin.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AdminProposalCancelledEvent {
+    /// Admin that cancelled the proposal.
+    pub admin: Address,
+    /// Proposed admin whose proposal was cancelled.
+    pub cancelled_proposed_admin: Address,
+    /// Ledger timestamp of the event.
+    pub timestamp: u64,
+}
+
 /// Emitted when a proposed admin accepts the role and the transfer completes.
 #[contracttype]
 #[allow(missing_docs)]
@@ -969,6 +981,12 @@ impl DelegationRegistry {
             return Err(DelegationError::InvalidParam);
         }
 
+        // Proposing the current admin is a no-op that would leave a stale
+        // pending proposal; reject it.
+        if new_admin == current_admin {
+            return Err(DelegationError::InvalidParam);
+        }
+
         env.storage()
             .instance()
             .set(&DataKey::ProposedAdmin, &new_admin);
@@ -984,6 +1002,47 @@ impl DelegationRegistry {
             AdminProposedEvent {
                 current_admin,
                 proposed_admin: new_admin,
+                timestamp: env.ledger().timestamp(),
+            },
+        );
+
+        Ok(true)
+    }
+
+    /// Returns the pending admin proposal, if any.
+    pub fn get_proposed_admin(env: Env) -> Option<Address> {
+        env.storage()
+            .instance()
+            .get::<DataKey, Address>(&DataKey::ProposedAdmin)
+    }
+
+    /// Cancels a pending admin proposal before it is accepted.
+    pub fn cancel_admin_proposal(env: Env) -> Result<bool, DelegationError> {
+        let current_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DelegationError::NotInitialized)?;
+
+        current_admin.require_auth();
+
+        let proposed_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ProposedAdmin)
+            .ok_or(DelegationError::NoPendingAdmin)?;
+
+        env.storage().instance().remove(&DataKey::ProposedAdmin);
+
+        env.events().publish(
+            (
+                EVENT_TOPIC_CONTRACT,
+                symbol_short!("adm_cncl"),
+                current_admin.clone(),
+            ),
+            AdminProposalCancelledEvent {
+                admin: current_admin,
+                cancelled_proposed_admin: proposed_admin,
                 timestamp: env.ledger().timestamp(),
             },
         );

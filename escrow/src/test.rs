@@ -5406,4 +5406,90 @@ mod schema_and_milestone_tests {
         let result = client.try_cancel_mutual(&99u64, &buyer, &seller, &reason);
         assert_eq!(result, Err(Ok(EscrowError::NotFound)));
     }
+
+    fn setup_yield_settlement_escrow(
+        env: &Env,
+    ) -> (
+        EscrowContractClient<'_>,
+        Address,
+        Address,
+        Address,
+        Address,
+        u64,
+    ) {
+        env.mock_all_auths();
+        let (client, admin, contract_id) = setup_client(env);
+        let buyer = Address::generate(env);
+        let seller = Address::generate(env);
+        let token_admin = Address::generate(env);
+        let token = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        let asset = soroban_sdk::token::StellarAssetClient::new(env, &token);
+        asset.mint(&buyer, &10_000);
+        asset.mint(&contract_id, &10_000);
+        client.add_token(&admin, &token);
+        let order_id = BytesN::from_array(env, &[0xABu8; 32]);
+        let escrow_id = client.deposit(
+            &buyer,
+            &seller,
+            &token,
+            &1_000i128,
+            &order_id,
+            &1_000u32,
+            &None,
+            &None,
+        );
+        let lending = Address::generate(env);
+        client.set_yield_config(&admin, &escrow_id, &lending, &1_000u32);
+        client.set_yield_split_config(&admin, &escrow_id, &5_000u32);
+        env.ledger().with_mut(|li| {
+            li.sequence_number = 100;
+            li.timestamp = 31_536_000;
+        });
+        (client, admin, buyer, seller, token, escrow_id)
+    }
+
+    #[test]
+    fn yield_split_is_applied_on_full_release() {
+        let env = Env::default();
+        let (client, _admin, buyer, seller, token, escrow_id) =
+            setup_yield_settlement_escrow(&env);
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+
+        client.release(&escrow_id, &buyer, &seller);
+
+        // Principal: 1000 -> seller 975, fee 25. Yield: 100 -> 50/50.
+        assert_eq!(token_client.balance(&buyer), 9_050);
+        assert_eq!(token_client.balance(&seller), 1_025);
+    }
+
+    #[test]
+    fn yield_split_is_applied_on_full_refund() {
+        let env = Env::default();
+        let (client, _admin, buyer, seller, token, escrow_id) =
+            setup_yield_settlement_escrow(&env);
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+
+        client.refund(&escrow_id, &seller);
+
+        // Principal: 1000 returned to buyer. Yield: 100 -> 50/50.
+        assert_eq!(token_client.balance(&buyer), 10_050);
+        assert_eq!(token_client.balance(&seller), 50);
+    }
+
+    #[test]
+    fn yield_split_is_applied_on_split_release() {
+        let env = Env::default();
+        let (client, _admin, buyer, seller, token, escrow_id) =
+            setup_yield_settlement_escrow(&env);
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+        let shares = soroban_sdk::vec![&env, (seller.clone(), 1_000i128)];
+
+        client.split_release(&escrow_id, &buyer, &shares);
+
+        // Principal: 1000 -> seller 975, fee 25. Yield: 100 -> 50/50.
+        assert_eq!(token_client.balance(&buyer), 9_050);
+        assert_eq!(token_client.balance(&seller), 1_025);
+    }
 }
