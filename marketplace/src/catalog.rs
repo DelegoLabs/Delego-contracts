@@ -1170,12 +1170,16 @@ mod tests {
     fn get_merchant_catalog_extends_sku_list_ttl() {
         use soroban_sdk::testutils::{storage::Persistent as _, Ledger};
         let ctx = setup();
-        let list = {
-            let mut v = Vec::new(&ctx.env);
-            v.push_back(listing(&ctx.env, symbol_short!("ttl"), &ctx.token));
-            v
-        };
-        ctx.client.batch_register_listings(&ctx.owner, &list);
+        // `get_merchant_catalog` reads the index written by `register_sku`
+        // (DataKey::MerchantCatalogSkuList), so seed the catalog that way.
+        ctx.client.register_sku(
+            &ctx.owner,
+            &ctx.merchant_id,
+            &symbol_short!("ttl"),
+            &100i128,
+            &ctx.token,
+            &5u32,
+        );
         let key = DataKey::MerchantCatalogSkuList(ctx.merchant_id);
         let seq = ctx.env.ledger().sequence();
         ctx.env
