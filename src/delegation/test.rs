@@ -2,7 +2,7 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
-use soroban_sdk::testutils::Address as _;
+use soroban_sdk::testutils::{Address as _, Ledger as _};
 use soroban_sdk::{Address, BytesN, Env, Symbol};
 
 use super::authorizations::SpendAuthorization;
@@ -10,9 +10,18 @@ use super::contract::{DelegationContract, DelegationContractClient};
 use super::errors::PermissionError;
 use super::state::DelegationState;
 
+fn agent_pubkey(env: &Env) -> BytesN<32> {
+    BytesN::from_array(env, &[7u8; 32])
+}
+
 fn new_state(env: &Env) -> (DelegationState, Address) {
     let token = Address::generate(env);
-    let mut state = DelegationState::new(env, Address::generate(env), Address::generate(env));
+    let mut state = DelegationState::new(
+        env,
+        Address::generate(env),
+        Address::generate(env),
+        agent_pubkey(env),
+    );
     state.add_allowance(env, token.clone(), 1_000);
     (state, token)
 }
@@ -20,7 +29,7 @@ fn new_state(env: &Env) -> (DelegationState, Address) {
 fn authorization(env: &Env, agent: &Address, asset: &Address) -> SpendAuthorization {
     SpendAuthorization {
         agent: agent.clone(),
-        agent_pubkey: BytesN::from_array(env, &[7u8; 32]),
+        agent_pubkey: agent_pubkey(env),
         asset: asset.clone(),
         amount: 100,
         epoch: 0,
@@ -52,7 +61,12 @@ fn record_spend_rejects_non_positive_amounts() {
 fn record_spend_rejects_overflow_without_panicking() {
     let env = Env::default();
     let token = Address::generate(&env);
-    let mut state = DelegationState::new(&env, Address::generate(&env), Address::generate(&env));
+    let mut state = DelegationState::new(
+        &env,
+        Address::generate(&env),
+        Address::generate(&env),
+        agent_pubkey(&env),
+    );
     state.add_allowance(&env, token.clone(), i128::MAX);
 
     assert_eq!(state.record_spend(&token, i128::MAX), Ok(()));
@@ -74,7 +88,7 @@ fn execute_spend_rejects_replayed_nonce() {
     let owner = Address::generate(&env);
     let agent = Address::generate(&env);
     let asset = Address::generate(&env);
-    client.create_delegation(&delegation_id, &owner, &agent);
+    client.create_delegation(&delegation_id, &owner, &agent, &agent_pubkey(&env));
     client.grant_asset_allowance(&delegation_id, &asset, &1_000);
 
     // The delegation expects nonce 0; this authorization reuses a future nonce.
@@ -101,7 +115,7 @@ fn execute_spend_rejects_non_positive_amount() {
     let owner = Address::generate(&env);
     let agent = Address::generate(&env);
     let asset = Address::generate(&env);
-    client.create_delegation(&delegation_id, &owner, &agent);
+    client.create_delegation(&delegation_id, &owner, &agent, &agent_pubkey(&env));
     client.grant_asset_allowance(&delegation_id, &asset, &1_000);
 
     let mut auth = authorization(&env, &agent, &asset);
@@ -131,7 +145,7 @@ fn execute_spend_rejects_forged_signature() {
     let owner = Address::generate(&env);
     let agent = Address::generate(&env);
     let asset = Address::generate(&env);
-    client.create_delegation(&delegation_id, &owner, &agent);
+    client.create_delegation(&delegation_id, &owner, &agent, &agent_pubkey(&env));
     client.grant_asset_allowance(&delegation_id, &asset, &1_000);
 
     let auth = authorization(&env, &agent, &asset);
@@ -147,4 +161,119 @@ fn execute_spend_rejects_forged_signature() {
     assert_eq!(state.nonce, 0);
     let idx = state.find_allowance_idx(&asset).unwrap();
     assert_eq!(state.allowances.get(idx).unwrap().spent_stroops, 0);
+}
+
+#[test]
+fn execute_spend_rejects_mismatched_agent_pubkey() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationContract, ());
+    let client = DelegationContractClient::new(&env, &contract_id);
+
+    let delegation_id = Symbol::new(&env, "deleg");
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let asset = Address::generate(&env);
+    client.create_delegation(&delegation_id, &owner, &agent, &agent_pubkey(&env));
+    client.grant_asset_allowance(&delegation_id, &asset, &1_000);
+
+    let mut auth = authorization(&env, &agent, &asset);
+    auth.agent_pubkey = BytesN::from_array(&env, &[42u8; 32]);
+
+    assert_eq!(
+        client.try_execute_spend(&delegation_id, &auth),
+        Err(Ok(PermissionError::InvalidSignature))
+    );
+}
+
+#[test]
+fn execute_spend_rejects_expired_delegation() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationContract, ());
+    let client = DelegationContractClient::new(&env, &contract_id);
+
+    let delegation_id = Symbol::new(&env, "deleg");
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let asset = Address::generate(&env);
+    client.create_delegation(&delegation_id, &owner, &agent, &agent_pubkey(&env));
+    client.grant_asset_allowance(&delegation_id, &asset, &1_000);
+
+    env.as_contract(&contract_id, || {
+        let mut state = DelegationContract::get_delegation_state(&env, delegation_id.clone())
+            .unwrap();
+        state.expires_at = 5;
+        env.storage().instance().set(&delegation_id, &state);
+    });
+    env.ledger().with_mut(|li| {
+        li.sequence_number = 6;
+    });
+
+    let auth = authorization(&env, &agent, &asset);
+    assert_eq!(
+        client.try_execute_spend(&delegation_id, &auth),
+        Err(Ok(PermissionError::DelegationExpired))
+    );
+}
+
+#[test]
+fn reactivate_account_requires_frozen_status() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationContract, ());
+    let client = DelegationContractClient::new(&env, &contract_id);
+
+    let delegation_id = Symbol::new(&env, "deleg");
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    client.create_delegation(&delegation_id, &owner, &agent, &agent_pubkey(&env));
+
+    assert_eq!(
+        client.try_reactivate_account(&owner),
+        Err(Ok(PermissionError::AccountNotFrozen))
+    );
+
+    client.trigger_emergency_killswitch(&owner);
+    assert_eq!(client.try_reactivate_account(&owner), Ok(Ok(())));
+}
+
+#[test]
+fn increment_epoch_rejects_overflow() {
+    let env = Env::default();
+    let (mut state, _) = new_state(&env);
+    state.epoch_config.current_epoch = u32::MAX;
+    assert_eq!(state.increment_epoch(&env), Err(PermissionError::StaleEpoch));
+}
+
+#[test]
+fn mutating_entrypoints_require_owner_auth() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationContract, ());
+    let client = DelegationContractClient::new(&env, &contract_id);
+
+    let delegation_id = Symbol::new(&env, "deleg");
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let asset = Address::generate(&env);
+    client.create_delegation(&delegation_id, &owner, &agent, &agent_pubkey(&env));
+
+    client.pause_delegation(&delegation_id);
+    assert!(env
+        .auths()
+        .iter()
+        .any(|(addr, _)| addr == &owner));
+
+    client.resume_delegation(&delegation_id);
+    assert!(env
+        .auths()
+        .iter()
+        .any(|(addr, _)| addr == &owner));
+
+    client.grant_asset_allowance(&delegation_id, &asset, &500);
+    assert!(env
+        .auths()
+        .iter()
+        .any(|(addr, _)| addr == &owner));
 }

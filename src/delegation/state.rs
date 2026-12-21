@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, Address, Env, Symbol, Vec};
+use soroban_sdk::{contracttype, Address, BytesN, Env, Vec};
 
 use super::errors::PermissionError;
 
@@ -37,6 +37,8 @@ pub struct MultiAssetDelegation {
 pub struct DelegationState {
     pub owner: Address,
     pub agent: Address,
+    /// Ed25519 public key bound to this delegation's agent.
+    pub agent_pubkey: BytesN<32>,
     pub is_paused: bool,
     pub epoch_config: EpochConfig,
     pub allowances: Vec<AssetAllowance>,
@@ -55,10 +57,11 @@ pub enum DelegationStatus {
 }
 
 impl DelegationState {
-    pub fn new(env: &Env, owner: Address, agent: Address) -> Self {
+    pub fn new(env: &Env, owner: Address, agent: Address, agent_pubkey: BytesN<32>) -> Self {
         DelegationState {
             owner,
             agent,
+            agent_pubkey,
             is_paused: false,
             epoch_config: EpochConfig {
                 current_epoch: 0,
@@ -76,9 +79,14 @@ impl DelegationState {
         self.status == DelegationStatus::Expired || self.expires_at < now
     }
 
-    pub fn increment_epoch(&mut self, env: &Env) {
-        self.epoch_config.current_epoch += 1;
+    pub fn increment_epoch(&mut self, env: &Env) -> Result<(), PermissionError> {
+        self.epoch_config.current_epoch = self
+            .epoch_config
+            .current_epoch
+            .checked_add(1)
+            .ok_or(PermissionError::StaleEpoch)?;
         self.epoch_config.epoch_started_ledger = env.ledger().sequence();
+        Ok(())
     }
 
     pub fn add_allowance(

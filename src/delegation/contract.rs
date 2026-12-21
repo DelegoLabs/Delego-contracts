@@ -3,7 +3,7 @@
 //! Every spend must arrive with a [`SpendAuthorization`] that is bound to the
 //! delegation (agent key, epoch, nonce) and signed by the agent's Ed25519 key.
 
-use soroban_sdk::{contract, contractimpl, contracttype, Address, BytesN, Env, Symbol, Vec};
+use soroban_sdk::{contract, contractimpl, contracttype, Address, BytesN, Env, Symbol};
 
 use super::authorizations::SpendAuthorization;
 use super::errors::PermissionError;
@@ -42,18 +42,19 @@ pub struct DelegationContract;
 
 #[contractimpl]
 impl DelegationContract {
-    /// Creates a delegation from `owner` to `agent`.
+    /// Creates a delegation from `owner` to `agent` bound to `agent_pubkey`.
     pub fn create_delegation(
         env: Env,
         delegation_id: Symbol,
         owner: Address,
         agent: Address,
+        agent_pubkey: BytesN<32>,
     ) -> Result<(), PermissionError> {
         owner.require_auth();
         if env.storage().instance().has(&delegation_id) {
             return Err(PermissionError::PermissionDenied);
         }
-        let state = DelegationState::new(&env, owner.clone(), agent);
+        let state = DelegationState::new(&env, owner.clone(), agent, agent_pubkey);
         Self::set_delegation_state(&env, delegation_id.clone(), &state);
         env.storage()
             .instance()
@@ -67,7 +68,8 @@ impl DelegationContract {
         delegation_id: Symbol,
     ) -> Result<(), PermissionError> {
         let mut state = Self::get_delegation_state(&env, delegation_id.clone())?;
-        state.increment_epoch(&env);
+        state.owner.require_auth();
+        state.increment_epoch(&env)?;
         state.is_paused = true;
         Self::set_delegation_state(&env, delegation_id, &state);
         Ok(())
@@ -78,7 +80,8 @@ impl DelegationContract {
         delegation_id: Symbol,
     ) -> Result<(), PermissionError> {
         let mut state = Self::get_delegation_state(&env, delegation_id.clone())?;
-        state.increment_epoch(&env);
+        state.owner.require_auth();
+        state.increment_epoch(&env)?;
         state.is_paused = false;
         Self::set_delegation_state(&env, delegation_id, &state);
         Ok(())
@@ -91,6 +94,7 @@ impl DelegationContract {
         spending_limit_stroops: i128,
     ) -> Result<(), PermissionError> {
         let mut state = Self::get_delegation_state(&env, delegation_id.clone())?;
+        state.owner.require_auth();
         state.add_allowance(&env, token_contract, spending_limit_stroops);
         Self::set_delegation_state(&env, delegation_id, &state);
         Ok(())
@@ -109,7 +113,7 @@ impl DelegationContract {
             .get(&DataKey::DelegationByOwner(delegator.clone()))
             .ok_or(PermissionError::PermissionDenied)?;
         let mut state = Self::get_delegation_state(&env, delegation_id.clone())?;
-        state.increment_epoch(&env);
+        state.increment_epoch(&env)?;
         state.is_paused = true;
         Self::set_delegation_state(&env, delegation_id, &state);
         Self::set_circuit_breaker_status(
@@ -133,13 +137,18 @@ impl DelegationContract {
         delegator: Address,
     ) -> Result<(), PermissionError> {
         delegator.require_auth();
+        if Self::get_circuit_breaker_status(&env, delegator.clone())
+            != AccountCircuitBreakerStatus::Frozen
+        {
+            return Err(PermissionError::AccountNotFrozen);
+        }
         let delegation_id: Symbol = env
             .storage()
             .instance()
             .get(&DataKey::DelegationByOwner(delegator.clone()))
             .ok_or(PermissionError::PermissionDenied)?;
         let mut state = Self::get_delegation_state(&env, delegation_id.clone())?;
-        state.increment_epoch(&env);
+        state.increment_epoch(&env)?;
         state.is_paused = false;
         Self::set_delegation_state(&env, delegation_id, &state);
         Self::set_circuit_breaker_status(
@@ -183,10 +192,17 @@ impl DelegationContract {
         if state.is_paused {
             return Err(PermissionError::DelegationPaused);
         }
+        if state.is_expired(env.ledger().sequence()) {
+            return Err(PermissionError::DelegationExpired);
+        }
 
-        // The authorization must have been issued for this delegation's agent.
+        // The authorization must have been issued for this delegation's agent
+        // and bound to the registered agent public key.
         if auth.agent != state.agent {
             return Err(PermissionError::PermissionDenied);
+        }
+        if auth.agent_pubkey != state.agent_pubkey {
+            return Err(PermissionError::InvalidSignature);
         }
 
         auth.validate_epoch(state.epoch_config.current_epoch as u64)?;
@@ -227,14 +243,6 @@ impl DelegationContract {
             .ok_or(PermissionError::PermissionDenied)
     }
 
-    pub fn set_delegation_state(
-        env: &Env,
-        delegation_id: Symbol,
-        state: &DelegationState,
-    ) {
-        env.storage().instance().set(&delegation_id, state);
-    }
-
     pub fn get_circuit_breaker_status(
         env: &Env,
         delegator: Address,
@@ -244,8 +252,14 @@ impl DelegationContract {
             .get(&DataKey::Status(delegator))
             .unwrap_or(AccountCircuitBreakerStatus::Normal)
     }
+}
 
-    pub fn set_circuit_breaker_status(
+impl DelegationContract {
+    fn set_delegation_state(env: &Env, delegation_id: Symbol, state: &DelegationState) {
+        env.storage().instance().set(&delegation_id, state);
+    }
+
+    fn set_circuit_breaker_status(
         env: &Env,
         delegator: Address,
         status: AccountCircuitBreakerStatus,
