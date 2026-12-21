@@ -259,30 +259,44 @@ fn reconcile(
     amount: i128,
 ) -> Result<i128, EscrowError> {
     EscrowContract::require_admin(env, &admin)?;
+    
+    // Validate token is on the allowlist (defense in depth).
+    if !EscrowContract::is_token_allowed(env.clone(), token.clone()) {
+        return Err(EscrowError::TokenNotAllowed);
+    }
+    
     if amount <= 0 {
         return Err(EscrowError::InvalidAmount);
     }
+    
     let remaining =
-        blend_yield::reconcile_stranded(env, &pool, amount).ok_or(EscrowError::InvalidAmount)?;
-    // Verified return: the recovered funds must actually land in the
-    // contract's primary reserves, so pull them from the reconciling admin
-    // and check the balance delta.
-    let client = soroban_sdk::token::Client::new(env, &token);
-    let this = env.current_contract_address();
-    let before = client.balance(&this);
-    client.transfer(&admin, &this, &amount);
-    let received = client
-        .balance(&this)
-        .checked_sub(before)
-        .ok_or(EscrowError::MathOverflow)?;
-    if received != amount {
-        return Err(EscrowError::InvalidAmount);
-    }
+        blend_yield::reconcile_stranded(env, &pool, &token, amount).ok_or(EscrowError::InvalidAmount)?;
+    
+    // Reentrancy guard: protect the verified return transfer from malicious
+    // token contracts attempting to re-enter during the transfer (issue #842).
+    let received = crate::with_reentrancy_guard(env, || -> Result<i128, EscrowError> {
+        // Verified return: the recovered funds must actually land in the
+        // contract's primary reserves, so pull them from the reconciling admin
+        // and check the balance delta.
+        let client = soroban_sdk::token::Client::new(env, &token);
+        let this = env.current_contract_address();
+        let before = client.balance(&this);
+        client.transfer(&admin, &this, &amount);
+        let received = client
+            .balance(&this)
+            .checked_sub(before)
+            .ok_or(EscrowError::MathOverflow)?;
+        if received != amount {
+            return Err(EscrowError::InvalidAmount);
+        }
+        Ok(received)
+    })?;
+    
     env.events().publish(
         (symbol_short!("escrow"), symbol_short!("pl_recon")),
         StrandedPrincipalReconciledEvent {
             pool,
-            recovered_amount: amount,
+            recovered_amount: received,
             remaining_stranded: remaining,
         },
     );
@@ -356,9 +370,9 @@ impl EscrowContract {
         detach_approvals(&env, &pool)
     }
 
-    /// Principal written off `pool` and settled from primary reserves.
-    pub fn get_stranded_principal(env: Env, pool: Address) -> i128 {
-        blend_yield::stranded_principal(&env, &pool)
+    /// Principal written off `pool` for `token` and settled from primary reserves.
+    pub fn get_stranded_principal(env: Env, pool: Address, token: Address) -> i128 {
+        blend_yield::stranded_principal(&env, &pool, &token)
     }
 }
 
@@ -495,7 +509,7 @@ mod tests {
         assert_eq!(f.balance(&f.contract), 0);
         // The pool was never touched and its position is tracked as stranded.
         assert_eq!(f.balance(&f.pool), pool_balance);
-        assert_eq!(f.client.get_stranded_principal(&f.pool), 1_000);
+        assert_eq!(f.client.get_stranded_principal(&f.pool, &f.token), 1_000);
     }
 
     fn strand_1000(f: &DefiFixture) {
@@ -505,7 +519,7 @@ mod tests {
         detach_fully(f);
         StellarAssetClient::new(&f.env, &f.token).mint(&f.contract, &1_000);
         f.client.refund(&id, &f.seller);
-        assert_eq!(f.client.get_stranded_principal(&f.pool), 1_000);
+        assert_eq!(f.client.get_stranded_principal(&f.pool, &f.token), 1_000);
     }
 
     #[test]
@@ -518,7 +532,7 @@ mod tests {
             .client
             .reconcile_stranded_principal(&f.admin, &f.pool, &f.token, &400);
         assert_eq!(remaining, 600);
-        assert_eq!(f.client.get_stranded_principal(&f.pool), 600);
+        assert_eq!(f.client.get_stranded_principal(&f.pool, &f.token), 600);
         assert_eq!(f.balance(&f.contract), 400);
         let (_, _, data) = f.env.events().all().last().unwrap();
         let event: StrandedPrincipalReconciledEvent = data.into_val(&f.env);
@@ -541,7 +555,7 @@ mod tests {
                 .reconcile_stranded_principal(&f.admin, &f.pool, &f.token, &600),
             0
         );
-        assert_eq!(f.client.get_stranded_principal(&f.pool), 0);
+        assert_eq!(f.client.get_stranded_principal(&f.pool, &f.token), 0);
         assert_eq!(f.balance(&f.contract), 1_000);
     }
 
