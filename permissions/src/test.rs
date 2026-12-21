@@ -5629,8 +5629,8 @@ mod test {
 #[cfg(test)]
 mod expiry_and_allowance_sweep_tests {
     use crate::{
-        compute_expiry_ledger, AllowanceReclaimedEvent, PermissionError, PermissionsContract,
-        PermissionsContractClient,
+        compute_expiry_ledger, validate_sub_delegation, AllowanceReclaimedEvent, PermissionError,
+        PermissionsContract, PermissionsContractClient,
     };
     use soroban_sdk::{
         symbol_short,
@@ -5939,7 +5939,28 @@ mod expiry_and_allowance_sweep_tests {
         // Depth 3 would exceed MAX_HIERARCHY_DEPTH (3) and must be rejected.
         assert_eq!(
             client.try_grant_child(&d2, &d3, &d4, &1250, &125, &merchants, &10000,),
-            Err(Ok(PermissionError::MaxHierarchyDepthExceeded))
+            Err(Ok(PermissionError::MaxDelegationDepthExceeded))
+        );
+    }
+
+    #[test]
+    fn test_validate_sub_delegation_accepts_strict_subset() {
+        assert_eq!(validate_sub_delegation(0b111, 0b011), Ok(()));
+    }
+
+    #[test]
+    fn test_validate_sub_delegation_rejects_equal_scope() {
+        assert_eq!(
+            validate_sub_delegation(0b011, 0b011),
+            Err(PermissionError::ExceedsParentLimit)
+        );
+    }
+
+    #[test]
+    fn test_validate_sub_delegation_rejects_escalation() {
+        assert_eq!(
+            validate_sub_delegation(0b011, 0b111),
+            Err(PermissionError::ExceedsParentLimit)
         );
     }
 
