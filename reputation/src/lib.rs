@@ -4161,6 +4161,21 @@ impl ReputationContract {
 
     // --- Sybil Flag Reporting with Slashing (issue #580) ---
 
+    /// Configure the token contract used to escrow review-flag bonds and pay
+    /// reporter rewards. Admin-only.
+    pub fn set_flag_bond_token(
+        env: Env,
+        admin: Address,
+        token: Address,
+    ) -> Result<(), ReputationError> {
+        flags::set_flag_bond_token(env, admin, token)
+    }
+
+    /// Return the configured review-flag bond token address, if any.
+    pub fn get_flag_bond_token(env: Env) -> Option<Address> {
+        flags::get_flag_bond_token(env)
+    }
+
     /// Flag a suspicious review by staking a collateral bond.
     pub fn flag_review(
         env: Env,
@@ -4180,6 +4195,11 @@ impl ReputationContract {
         upheld: bool,
     ) -> Result<bool, ReputationError> {
         flags::resolve_review_flag(env, arbiter, flag_id, upheld)
+    }
+
+    /// Withdraw accumulated reporter rewards (refunded bond + bounty).
+    pub fn claim_reporter_reward(env: Env, reporter: Address) -> Result<i128, ReputationError> {
+        flags::claim_reporter_reward(env, reporter)
     }
 
     /// Retrieve a review flag report by flag_id.
