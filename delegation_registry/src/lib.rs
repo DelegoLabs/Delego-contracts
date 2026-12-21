@@ -561,6 +561,22 @@ pub struct EphemeralSessionBounds {
     pub max_spending_limit: i128,
 }
 
+/// Emitted when an owner renews an active or paused delegation (issue #871).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DelegationRenewedEvent {
+    /// Unique delegation identifier.
+    pub delegation_id: u64,
+    /// Owner address authorizing the renewal.
+    pub owner: Address,
+    /// Previous expiration ledger sequence.
+    pub old_expires_at_ledger: u32,
+    /// New expiration ledger sequence.
+    pub new_expires_at_ledger: u32,
+    /// Updated record version after renewal.
+    pub version: u32,
+}
+
 /// Emitted when a sliding-window spend rate limit is configured for a
 /// delegation (issue #494).
 #[contracttype]
@@ -1316,6 +1332,60 @@ impl DelegationRegistry {
         );
 
         Ok(true)
+    }
+
+    /// Extends `expires_at_ledger` on an active or paused delegation in place,
+    /// preserving sub-accounts, rate limits, keepers, and version history.
+    pub fn renew_delegation(
+        env: Env,
+        delegation_id: u64,
+        additional_ttl_ledgers: u32,
+    ) -> Result<u32, DelegationError> {
+        let mut record = Self::load_delegation_by_id(&env, delegation_id)
+            .ok_or(DelegationError::NotFound)?;
+
+        record.owner.require_auth();
+
+        if record.status != DelegationStatus::Active && record.status != DelegationStatus::Paused {
+            return Err(DelegationError::NotActive);
+        }
+
+        if env.ledger().sequence() >= record.expires_at_ledger {
+            return Err(DelegationError::Expired);
+        }
+
+        if additional_ttl_ledgers == 0 {
+            return Err(DelegationError::InvalidTtl);
+        }
+
+        let old_expires_at_ledger = record.expires_at_ledger;
+        let new_expires_at_ledger = old_expires_at_ledger
+            .checked_add(additional_ttl_ledgers)
+            .ok_or(DelegationError::ArithmeticOverflow)?;
+
+        record.expires_at_ledger = new_expires_at_ledger;
+        record.version = Self::increment_version(&env, delegation_id);
+        record.updated_at = env.ledger().timestamp();
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Delegation(delegation_id), &record);
+        Self::write_delegation_v2(&env, &record);
+        Self::store_snapshot(&env, delegation_id, &record);
+        Self::bump_delegation(&env, delegation_id, &record.owner);
+
+        env.events().publish(
+            (EVENT_TOPIC_CONTRACT, symbol_short!("renewed"), delegation_id),
+            DelegationRenewedEvent {
+                delegation_id,
+                owner: record.owner.clone(),
+                old_expires_at_ledger,
+                new_expires_at_ledger,
+                version: record.version,
+            },
+        );
+
+        Ok(new_expires_at_ledger)
     }
 
     /// Resumes a paused delegation.
@@ -2250,6 +2320,29 @@ impl DelegationRegistry {
         env.storage()
             .persistent()
             .get(&DataKey::SpendRateLimit(delegation_id))
+    }
+
+    /// Removes the configured sliding-window spend rate limit for a delegation.
+    /// Requires authorization from the delegation owner.
+    pub fn remove_spend_rate_limit(env: Env, delegation_id: u64) -> Result<(), DelegationError> {
+        let record =
+            Self::load_delegation_by_id(&env, delegation_id).ok_or(DelegationError::NotFound)?;
+        record.owner.require_auth();
+
+        env.storage()
+            .persistent()
+            .remove(&DataKey::SpendRateLimit(delegation_id));
+
+        env.events().publish(
+            (
+                EVENT_TOPIC_CONTRACT,
+                symbol_short!("rate_clr"),
+                delegation_id,
+            ),
+            delegation_id,
+        );
+
+        Ok(())
     }
 
     /// Checks a proposed spend against the delegation's sliding-window spend
@@ -3714,6 +3807,40 @@ impl DelegationRegistry {
         env.storage()
             .persistent()
             .get(&DataKey::MerchantFilter(delegation_id))
+    }
+
+    /// Removes the configured merchant filter and all associated `MerchantSpent`
+    /// entries for `delegation_id`. Requires authorization from the delegation owner.
+    pub fn remove_merchant_filter(env: Env, delegation_id: u64) -> Result<(), DelegationError> {
+        let record =
+            Self::load_delegation_by_id(&env, delegation_id).ok_or(DelegationError::NotFound)?;
+        record.owner.require_auth();
+
+        if let Some(filter) = env
+            .storage()
+            .persistent()
+            .get::<_, DelegationMerchantFilter>(&DataKey::MerchantFilter(delegation_id))
+        {
+            for merchant in filter.allowed_merchants.iter() {
+                env.storage()
+                    .persistent()
+                    .remove(&DataKey::MerchantSpent(delegation_id, merchant));
+            }
+            env.storage()
+                .persistent()
+                .remove(&DataKey::MerchantFilter(delegation_id));
+        }
+
+        env.events().publish(
+            (
+                EVENT_TOPIC_CONTRACT,
+                symbol_short!("merch_clr"),
+                delegation_id,
+            ),
+            delegation_id,
+        );
+
+        Ok(())
     }
 
     /// Returns the cumulative stroops already spent by `delegation_id` with
