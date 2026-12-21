@@ -51,7 +51,8 @@ pub(crate) enum Key {
     /// Pool isolated by an emergency detach (issue #597).
     DetachedPool(Address),
     /// Principal written off a detached pool and settled from reserves.
-    StrandedPrincipal(Address),
+    /// Keyed by (pool, token) to track different tokens separately.
+    StrandedPrincipal(Address, Address),
 }
 
 #[contracttype]
@@ -116,10 +117,10 @@ pub fn detach_pool(env: &Env, pool: &Address) -> bool {
     true
 }
 
-/// Total principal of positions written off `pool` after it was detached.
+/// Total principal of positions written off `pool` for `token` after it was detached.
 /// Those positions were settled from the contract's primary reserves.
-pub fn stranded_principal(env: &Env, pool: &Address) -> i128 {
-    let key = Key::StrandedPrincipal(pool.clone());
+pub fn stranded_principal(env: &Env, pool: &Address, token: &Address) -> i128 {
+    let key = Key::StrandedPrincipal(pool.clone(), token.clone());
     let principal: Option<i128> = env.storage().persistent().get(&key);
     if principal.is_some() {
         bump(env, &key);
@@ -139,12 +140,12 @@ pub fn reattach_pool(env: &Env, pool: &Address) -> bool {
     true
 }
 
-/// Decrement the stranded principal of `pool` by `amount` recovered funds
+/// Decrement the stranded principal of `pool` for `token` by `amount` recovered funds
 /// (issue #842). Returns the remaining stranded principal, or `None` when
 /// `amount` exceeds what is currently stranded.
-pub fn reconcile_stranded(env: &Env, pool: &Address, amount: i128) -> Option<i128> {
-    let key = Key::StrandedPrincipal(pool.clone());
-    let remaining = stranded_principal(env, pool).checked_sub(amount)?;
+pub fn reconcile_stranded(env: &Env, pool: &Address, token: &Address, amount: i128) -> Option<i128> {
+    let key = Key::StrandedPrincipal(pool.clone(), token.clone());
+    let remaining = stranded_principal(env, pool, token).checked_sub(amount)?;
     if remaining < 0 {
         return None;
     }
@@ -253,10 +254,10 @@ pub fn redeem(env: &Env, id: u64) {
     if is_pool_detached(env, &cfg.lending_pool_contract) {
         // Never call a detached pool: write the position off and let the
         // caller settle principal from the contract's primary reserves.
-        let stranded_key = Key::StrandedPrincipal(cfg.lending_pool_contract.clone());
+        let stranded_key = Key::StrandedPrincipal(cfg.lending_pool_contract.clone(), position.token.clone());
         let stranded = checked(
             env,
-            stranded_principal(env, &cfg.lending_pool_contract).checked_add(position.principal),
+            stranded_principal(env, &cfg.lending_pool_contract, &position.token).checked_add(position.principal),
         );
         env.storage().persistent().set(&stranded_key, &stranded);
         bump(env, &stranded_key);
