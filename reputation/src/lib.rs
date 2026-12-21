@@ -860,6 +860,16 @@ pub struct EntityHistoryPrunedEvent {
     pub pruned_by: Address,
 }
 
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ReviewCommitmentSubmittedEvent {
+    pub escrow_id: u64,
+    pub reviewer: Address,
+    pub merchant: Address,
+    pub rating: u32,
+    pub verified_purchase: bool,
+}
+
 /// Emitted when a confirmed fraud ruling slashes a merchant's score
 /// (issue #392). `strike_count` is the permanent lifetime count, and
 /// `accumulated_penalty_bps` is the total slash still applied at every
@@ -990,6 +1000,8 @@ pub enum DataKey {
     Admin,
     PendingAdmin,
     Config,
+    /// Authorized escrow contract address allowed to submit reviews (issue #XXX).
+    AuthorizedEscrowContract,
     Reputation(Address),
     TransactionHistory(Address),
     TransactionRecord(u64),
@@ -2688,6 +2700,35 @@ impl ReputationContract {
         Ok(())
     }
 
+    /// Sets the authorized escrow contract address allowed to submit reviews.
+    /// Admin only. The escrow contract address is used to validate review commitments
+    /// and prevent forged reviews from arbitrary callers.
+    pub fn set_authorized_escrow_contract(
+        env: Env,
+        admin: Address,
+        escrow_contract: Address,
+    ) -> Result<(), ReputationError> {
+        admin.require_auth();
+        Self::require_caller_is_admin(&env, &admin)?;
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::AuthorizedEscrowContract, &escrow_contract);
+        env.storage().persistent().extend_ttl(
+            &DataKey::AuthorizedEscrowContract,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        Ok(())
+    }
+
+    /// Returns the authorized escrow contract address, if set.
+    pub fn get_authorized_escrow_contract(env: Env) -> Option<Address> {
+        env.storage()
+            .persistent()
+            .get(&DataKey::AuthorizedEscrowContract)
+    }
+
     // --- Internal helpers ---
 
     fn require_admin(env: &Env) -> Result<Address, ReputationError> {
@@ -3339,6 +3380,8 @@ impl ReputationContract {
     ///
     /// Caller must be the buyer of the escrow, and the escrow must be in
     /// Released status. Each escrow_id can only have one review commitment.
+    /// The escrow_contract must match the authorized escrow contract to prevent
+    /// forged reviews from arbitrary callers.
     pub fn submit_review_commitment(
         env: Env,
         caller: Address,
@@ -3351,6 +3394,13 @@ impl ReputationContract {
 
         // Validate rating range (1.0-5.0 stars mapped to 20..=100)
         validate_rating(rating)?;
+
+        // Validate escrow contract against authorized address
+        let authorized_escrow = Self::get_authorized_escrow_contract(env.clone())
+            .ok_or(ReputationError::UnverifiedOrder)?;
+        if escrow_contract != authorized_escrow {
+            return Err(ReputationError::UnverifiedOrder);
+        }
 
         // Check if review already committed. The key stores a `ReviewCommitment`
         // struct, so existence must be checked with `has` rather than decoded.
@@ -3380,7 +3430,12 @@ impl ReputationContract {
             return Err(ReputationError::NotBuyer);
         }
 
-        let merchant = escrow.seller;
+        let merchant = escrow.seller.clone();
+
+        // Check if merchant is frozen
+        if Self::is_frozen(env.clone(), merchant.clone()) {
+            return Err(ReputationError::FrozenEntity);
+        }
 
         // Store the review commitment
         let commitment = ReviewCommitment {
@@ -3390,7 +3445,7 @@ impl ReputationContract {
             rating,
             content_hash,
             submitted_ledger: env.ledger().sequence(),
-            verified_purchase: false,
+            verified_purchase: true,
         };
 
         env.storage().persistent().set(&commitment_key, &commitment);
@@ -3415,6 +3470,19 @@ impl ReputationContract {
             &merchant_reviews_key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
+        );
+
+        // Emit commitment event
+        let event = ReviewCommitmentSubmittedEvent {
+            escrow_id,
+            reviewer: caller,
+            merchant,
+            rating,
+            verified_purchase: true,
+        };
+        env.events().publish(
+            (symbol_short!("reput"), symbol_short!("review_com"), escrow_id),
+            event,
         );
 
         Ok(())
@@ -3693,6 +3761,8 @@ impl ReputationContract {
     /// Enter a rehabilitation program by posting collateral. A frozen or penalised merchant
     /// must stake collateral and complete `probation_orders_required` clean orders to restore
     /// their reputation score incrementally. Called by merchant who requires auth.
+    ///
+    /// Guard: Rejects overwriting an existing active rehabilitation program.
     pub fn enter_rehabilitation(
         env: Env,
         merchant: Address,
@@ -3702,6 +3772,14 @@ impl ReputationContract {
 
         if collateral_amount <= 0 {
             return Err(ReputationError::InvalidCollateralAmount);
+        }
+
+        // Guard against overwriting an existing active program
+        let program_key = DataKey::RehabilitationProgram(merchant.clone());
+        if let Some(existing) = env.storage().persistent().get::<_, RehabilitationProgram>(&program_key) {
+            if existing.status != symbol_short!("compl") {
+                return Err(ReputationError::InvalidReportStatus); // Already in active program
+            }
         }
 
         // Merchant must have been penalised (frozen or low score) to be eligible.
@@ -3732,9 +3810,9 @@ impl ReputationContract {
 
         env.storage()
             .persistent()
-            .set(&DataKey::RehabilitationProgram(merchant.clone()), &program);
+            .set(&program_key, &program);
         env.storage().persistent().extend_ttl(
-            &DataKey::RehabilitationProgram(merchant.clone()),
+            &program_key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
@@ -3821,14 +3899,29 @@ impl ReputationContract {
             return Err(ReputationError::ProbationNotComplete);
         }
 
+        // Guard: Check that program is not already completed (prevent repeated graduation calls)
+        if program.status == symbol_short!("compl") {
+            return Err(ReputationError::InvalidReportStatus);
+        }
+
         program.status = symbol_short!("compl");
         env.storage().persistent().set(&program_key, &program);
+        env.storage().persistent().extend_ttl(
+            &program_key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
 
         // Unfreeze the merchant if frozen
         if Self::is_frozen(env.clone(), merchant.clone()) {
             env.storage()
                 .persistent()
                 .set(&DataKey::FrozenStatus(merchant.clone()), &false);
+            env.storage().persistent().extend_ttl(
+                &DataKey::FrozenStatus(merchant.clone()),
+                PERSISTENT_BUMP_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
         }
 
         let collateral_returned = program.collateral_staked_stroops;
