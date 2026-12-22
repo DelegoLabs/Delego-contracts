@@ -995,7 +995,10 @@ pub struct MerchantView {
     pub avg_rating: u32,
 }
 
-#[contracttype]
+/// Internal storage keys. Not exported in the contract spec: `DataKey` is
+/// never passed across the contract boundary, and its variant count exceeds
+/// the XDR `ScSpecUdtUnionV0` case limit (50), so spec generation would fail.
+#[contracttype(export = false)]
 pub enum DataKey {
     Admin,
     PendingAdmin,
@@ -1215,6 +1218,48 @@ const DEFAULT_PAGE_SIZE: u32 = 20;
 /// Hard upper bound on a single ranked-merchant page. Callers requesting a
 /// larger page are clamped to this value to keep gas bounded.
 const MAX_PAGE_SIZE: u32 = 50;
+
+/// Inserts `candidate` into `merchants` keeping the list sorted descending by
+/// `(score_bps, merchant_id)` and capped at `page_size` entries.
+///
+/// Returns `true` when the candidate did not fit (or evicted the previous
+/// tail), i.e. at least one eligible merchant was dropped from the page and a
+/// subsequent page exists.
+fn insert_ranked_candidate(
+    merchants: &mut Vec<MerchantView>,
+    candidate: MerchantView,
+    page_size: u32,
+) -> bool {
+    let mut insert_at = merchants.len();
+    let mut i = 0u32;
+    while i < merchants.len() {
+        let existing = match merchants.get(i) {
+            Some(view) => view,
+            None => break,
+        };
+        let candidate_precedes = candidate.score_bps > existing.score_bps
+            || (candidate.score_bps == existing.score_bps
+                && candidate.merchant_id > existing.merchant_id);
+        if candidate_precedes {
+            insert_at = i;
+            break;
+        }
+        i += 1;
+    }
+
+    if insert_at < merchants.len() {
+        merchants.insert(insert_at, candidate);
+    } else {
+        merchants.push_back(candidate);
+    }
+
+    if merchants.len() > page_size {
+        merchants.pop_back();
+        true
+    } else {
+        false
+    }
+}
 
 /// Persistent entries are bumped when they approach expiry and kept alive
 /// for roughly 30 days, matching the repository's persistent-storage policy.
@@ -2130,9 +2175,15 @@ impl ReputationContract {
 
     // --- Ranked Discovery Index ---
 
-    /// Returns a page of merchants ranked by descending reputation score,
-    /// using stable keyset pagination over the composite
+    /// Returns a page of merchants ranked by descending effective reputation
+    /// score, using stable keyset pagination over the composite
     /// `(score_bps, merchant_id)` index.
+    ///
+    /// `score_bps` is the same public score returned by
+    /// [`Self::get_reputation`]: while a merchant's `total_transactions` is
+    /// below `ReputationConfig::min_transactions_threshold`, its `score_bps`
+    /// and `avg_rating` are masked to `0` here as well. Masking happens before
+    /// cursor comparison and ordering so the index never leaks raw scores.
     ///
     /// The cursor semantics are `WHERE (score, id) < (cursor.score, cursor.id)`
     /// in descending order: the next page resumes strictly after the last
@@ -2150,7 +2201,7 @@ impl ReputationContract {
     ) -> Result<RankedMerchantPage, ReputationError> {
         // Require initialization so callers get a deterministic error rather
         // than an empty page against an unconfigured contract.
-        Self::get_config(env.clone())?;
+        let config = Self::get_config(env.clone())?;
 
         let page_size = if limit == 0 {
             DEFAULT_PAGE_SIZE
@@ -2158,14 +2209,17 @@ impl ReputationContract {
             limit.min(MAX_PAGE_SIZE)
         };
 
-        let total_count: u32 = env
+        // `ensure_merchant_id` stores this counter as u64 (merchant ids are
+        // u64), so read it at full width and clamp for the u32 wire field.
+        let merchant_count: u64 = env
             .storage()
             .instance()
             .get(&DataKey::MerchantCount)
             .unwrap_or(0);
+        let total_count: u32 = u32::try_from(merchant_count).unwrap_or(u32::MAX);
 
         let mut merchants: Vec<MerchantView> = Vec::new(&env);
-        if total_count == 0 {
+        if merchant_count == 0 {
             return Ok(RankedMerchantPage {
                 merchants,
                 has_more: false,
@@ -2175,16 +2229,13 @@ impl ReputationContract {
             });
         }
 
-        // Walk the merchant_id space in descending order, collecting entries
-        // that sort strictly after the cursor in `(score_bps, merchant_id)`
-        // descending order. `merchant_id` is assigned monotonically, so
-        // iterating ids downward visits candidates in the exact tie-break
-        // order the index requires; the score comparison then filters to the
-        // keyset window.
+        // Merchant ids are assigned in registration order, not score order, so
+        // the scan must examine every candidate and retain only the top
+        // `page_size` after the cursor. `merchants` stays sorted descending by
+        // `(score_bps, merchant_id)` and bounded to `page_size` entries, which
+        // keeps memory O(page_size) independent of the merchant count.
         let mut has_more = false;
-        let mut last_score_bps = 0u32;
-        let mut last_merchant_id = 0u64;
-        let mut id = total_count as u64;
+        let mut id = merchant_count;
         while id > 0 {
             id -= 1;
 
@@ -2203,42 +2254,42 @@ impl ReputationContract {
                 None => continue,
             };
 
+            let below_threshold = rep.total_transactions < config.min_transactions_threshold;
+            let score_bps = if below_threshold { 0 } else { rep.score };
+            let avg_rating = if below_threshold { 0 } else { rep.avg_rating };
+
             // Keyset filter: keep only pairs strictly less than the cursor
             // in descending `(score_bps, merchant_id)` order.
             if let Some(ref c) = cursor {
-                let after_cursor = rep.score < c.last_score_bps
-                    || (rep.score == c.last_score_bps && id < c.last_merchant_id);
+                let after_cursor = score_bps < c.last_score_bps
+                    || (score_bps == c.last_score_bps && id < c.last_merchant_id);
                 if !after_cursor {
                     continue;
                 }
             }
 
-            if merchants.len() >= page_size {
-                // We have a full page and found at least one more eligible
-                // record, so the caller can continue from the last emitted
-                // pair. The cursor must point at the last record already
-                // returned, not at the first record of the next page, or the
-                // keyset filter would skip that record.
-                has_more = true;
-                break;
-            }
-
-            last_score_bps = rep.score;
-            last_merchant_id = id;
-            merchants.push_back(MerchantView {
+            let candidate = MerchantView {
                 merchant_id: id,
                 entity,
-                score_bps: rep.score,
+                score_bps,
                 total_transactions: rep.total_transactions,
-                avg_rating: rep.avg_rating,
-            });
+                avg_rating,
+            };
+            if insert_ranked_candidate(&mut merchants, candidate, page_size) {
+                has_more = true;
+            }
         }
+
+        let (next_last_score_bps, next_last_merchant_id) = match merchants.last() {
+            Some(last) => (last.score_bps, last.merchant_id),
+            None => (0, 0),
+        };
 
         Ok(RankedMerchantPage {
             merchants,
             has_more,
-            next_last_score_bps: last_score_bps,
-            next_last_merchant_id: last_merchant_id,
+            next_last_score_bps,
+            next_last_merchant_id,
             total_count,
         })
     }
@@ -3434,7 +3485,7 @@ impl ReputationContract {
 
         // Check if merchant is frozen
         if Self::is_frozen(env.clone(), merchant.clone()) {
-            return Err(ReputationError::FrozenEntity);
+            return Err(ReputationError::EntityFrozen);
         }
 
         // Store the review commitment
@@ -3481,7 +3532,11 @@ impl ReputationContract {
             verified_purchase: true,
         };
         env.events().publish(
-            (symbol_short!("reput"), symbol_short!("review_com"), escrow_id),
+            (
+                symbol_short!("reput"),
+                Symbol::new(&env, "review_com"),
+                escrow_id,
+            ),
             event,
         );
 
@@ -3537,7 +3592,7 @@ impl ReputationContract {
             verdict: verdict.clone(),
             staked_vote_weight,
         };
-        votes.push_back(vote);
+        votes.push_back(vote.clone());
         env.storage().persistent().set(&vote_key, &votes);
         env.storage().persistent().extend_ttl(
             &vote_key,
@@ -5177,7 +5232,6 @@ impl ReputationContract {
 
 use delego_interfaces::ReputationReaderTrait;
 
-#[contractimpl]
 impl ReputationReaderTrait for ReputationContract {
     fn get_merchant_rating(env: Env, merchant: Address) -> Result<u32, u32> {
         match Self::get_reputation(env, merchant) {

@@ -56,7 +56,7 @@ fn signing_payload(env: &Env, contract: &Address, proof: &CarrierProof) -> Bytes
 
 pub(crate) fn set_carrier_oracle(env: &Env, carrier_oracle: &Address, public_key: &BytesN<32>) {
     // Reject all-zero public key to ensure oracle validity
-    let zero_key = BytesN::<32>::zero();
+    let zero_key = BytesN::from_array(env, &[0u8; 32]);
     if *public_key == zero_key {
         return; // Silently reject, could also return error
     }

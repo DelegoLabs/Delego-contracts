@@ -148,6 +148,7 @@ mod tests {
     use super::*;
     use soroban_sdk::testutils::storage::Persistent as _;
     use soroban_sdk::testutils::{Address as _, Events, Ledger};
+    use soroban_sdk::TryFromVal;
     use soroban_sdk::{contract, Env, IntoVal, Symbol, TryIntoVal, Val};
 
     #[contract]
