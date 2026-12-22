@@ -1646,6 +1646,9 @@ pub enum DataKey {
     /// Next expected nonce for a (owner, delegate, channel_id) triple's relayed spends.
     /// Enables parallel multi-channel nonce lanes (issue #367).
     ChannelNonce(Address, Address, u32),
+    /// Channel IDs (`u32`) with a recorded `ChannelNonce` for `(owner, delegate)`
+    /// so pruning removes only used lanes instead of scanning `0..=255` (issue #934).
+    ActiveChannels(Address, Address),
     /// Instance-level active verification policy.
     VerificationPolicy,
     /// Per-merchant verification state, keyed by merchant id.
@@ -2276,6 +2279,7 @@ impl PermissionsContract {
                 epoch_started_ledger: env.ledger().sequence(),
             });
         env.storage().persistent().set(&epoch_key, &epoch_config);
+        extend_persistent_ttl_if_needed(&env, &epoch_key);
 
         // Issue #369: a `None` scope clears any scope a previous grant
         // carried, so `re_grant` can never leave a stale, unenforced scope
@@ -3009,6 +3013,7 @@ impl PermissionsContract {
         if !addresses.contains(address) {
             addresses.push_back(address.clone());
             env.storage().persistent().set(key, &addresses);
+            extend_persistent_ttl_if_needed(env, key);
         }
     }
 
@@ -3479,6 +3484,30 @@ impl PermissionsContract {
     /// fail with [`PermissionError::MerchantNotAllowed`]. `merchants` must
     /// contain no duplicates and at most `MAX_MERCHANTS_PER_PERMISSION`
     /// entries, otherwise [`PermissionError::InvalidParam`] is returned.
+    /// Loads `(owner, delegate)`'s permission record and rejects terminal
+    /// (`Revoked`, `Expired`) or ledger-expired grants (issue #935).
+    fn load_live_permission(
+        env: &Env,
+        owner: &Address,
+        delegate: &Address,
+    ) -> Result<PermissionRecord, PermissionError> {
+        let key = DataKey::Permission(owner.clone(), delegate.clone());
+        let record: PermissionRecord = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .ok_or(PermissionError::PermissionNotFound)?;
+        match record.status {
+            PermissionStatus::Revoked => return Err(PermissionError::Unauthorized),
+            PermissionStatus::Expired => return Err(PermissionError::Expired),
+            PermissionStatus::Active | PermissionStatus::Paused => {}
+        }
+        if env.ledger().sequence() >= Self::effective_expiry(env, &record) {
+            return Err(PermissionError::Expired);
+        }
+        Ok(record)
+    }
+
     pub fn set_merchant_allowlist(
         env: Env,
         owner: Address,
@@ -3488,24 +3517,20 @@ impl PermissionsContract {
     ) -> Result<(), PermissionError> {
         owner.require_auth();
 
-        if !env
-            .storage()
-            .persistent()
-            .has(&DataKey::Permission(owner.clone(), delegate.clone()))
-        {
-            return Err(PermissionError::PermissionNotFound);
-        }
+        Self::load_live_permission(&env, &owner, &delegate)?;
 
         Self::validate_merchant_list(&env, &merchants)?;
 
         let merchant_count = merchants.len();
+        let allowlist_key = DataKey::MerchantAllowlist(owner.clone(), delegate.clone());
         env.storage().persistent().set(
-            &DataKey::MerchantAllowlist(owner.clone(), delegate.clone()),
+            &allowlist_key,
             &MerchantAllowlist {
                 is_enabled,
                 merchants,
             },
         );
+        extend_persistent_ttl_if_needed(&env, &allowlist_key);
 
         env.events().publish(
             (
@@ -3560,26 +3585,22 @@ impl PermissionsContract {
     ) -> Result<(), PermissionError> {
         owner.require_auth();
 
-        if !env
-            .storage()
-            .persistent()
-            .has(&DataKey::Permission(owner.clone(), delegate.clone()))
-        {
-            return Err(PermissionError::PermissionNotFound);
-        }
+        Self::load_live_permission(&env, &owner, &delegate)?;
 
         if start_hour_utc >= 24 || end_hour_utc >= 24 || (allowed_days_bitmap & !0x7F) != 0 {
             return Err(PermissionError::InvalidParam);
         }
 
+        let time_window_key = DataKey::TimeWindowRestriction(owner.clone(), delegate.clone());
         env.storage().persistent().set(
-            &DataKey::TimeWindowRestriction(owner.clone(), delegate.clone()),
+            &time_window_key,
             &TimeWindowRestriction {
                 start_hour_utc,
                 end_hour_utc,
                 allowed_days_bitmap,
             },
         );
+        extend_persistent_ttl_if_needed(&env, &time_window_key);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("timewin")),
@@ -3616,6 +3637,8 @@ impl PermissionsContract {
     /// # Errors
     /// - [`PermissionError::PermissionNotFound`] if no permission exists for
     ///   the pair.
+    /// - [`PermissionError::Unauthorized`] if the permission is revoked.
+    /// - [`PermissionError::Expired`] if the permission is expired.
     /// - [`PermissionError::InvalidParam`] if `scope` is malformed (see
     ///   `MAX_FUNCTIONS_PER_PERMISSION`).
     pub fn set_permission_scope(
@@ -3626,10 +3649,7 @@ impl PermissionsContract {
     ) -> Result<(), PermissionError> {
         owner.require_auth();
 
-        let key = DataKey::Permission(owner.clone(), delegate.clone());
-        if !env.storage().persistent().has(&key) {
-            return Err(PermissionError::PermissionNotFound);
-        }
+        Self::load_live_permission(&env, &owner, &delegate)?;
 
         if let Some(ref s) = scope {
             Self::validate_scope_config(&env, s)?;
@@ -4766,6 +4786,21 @@ impl PermissionsContract {
             .checked_add(1)
             .ok_or(PermissionError::InvalidNonce)?;
         env.storage().persistent().set(&nonce_key, &next_nonce);
+        extend_persistent_ttl_if_needed(&env, &nonce_key);
+
+        let active_channels_key = DataKey::ActiveChannels(owner.clone(), delegate.clone());
+        let mut active_channels: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&active_channels_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        if !active_channels.contains(channel_sig.channel_id) {
+            active_channels.push_back(channel_sig.channel_id);
+            env.storage()
+                .persistent()
+                .set(&active_channels_key, &active_channels);
+            extend_persistent_ttl_if_needed(&env, &active_channels_key);
+        }
 
         // apply_spend increments the child record, walks the full parent chain,
         // updates usage stats, and records the last spend ledger — identical to
@@ -6193,6 +6228,24 @@ impl PermissionsContract {
         bump_instance_ttl(&env);
     }
 
+    /// Returns the current contract admin, if initialized.
+    pub fn get_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::Admin)
+    }
+
+    /// Returns the currently proposed pending admin, if any.
+    pub fn get_pending_admin(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::PendingAdmin)
+    }
+
+    /// Returns whether self-delegation (`owner == delegate`) is globally allowed.
+    pub fn get_allow_self_delegation(env: Env) -> bool {
+        env.storage()
+            .instance()
+            .get(&DataKey::AllowSelfDelegation)
+            .unwrap_or(false)
+    }
+
     /// Propose a new admin as part of a two-step admin transfer.
     /// Only the current admin can propose. Stores the proposed address
     /// until `accept_admin` is called by that address.
@@ -6209,6 +6262,9 @@ impl PermissionsContract {
             .ok_or(PermissionError::NotFound)?;
         if caller != stored_admin {
             return Err(PermissionError::Unauthorized);
+        }
+        if new_admin == stored_admin {
+            return Err(PermissionError::InvalidParam);
         }
         env.storage()
             .instance()
@@ -6307,7 +6363,7 @@ impl PermissionsContract {
 
         env.storage()
             .instance()
-            .set(&DataKey::FrozenRelayer(relayer.clone()), &false);
+            .remove(&DataKey::FrozenRelayer(relayer.clone()));
         bump_instance_ttl(&env);
 
         env.events().publish(
@@ -6386,9 +6442,32 @@ impl PermissionsContract {
     }
 
     /// Deactivate `sponsor`'s gas sponsorship policy so no further relayer fees
-    /// or deposits can be processed until reconfigured.
+    /// or deposits can be processed until reconfigured or reactivated.
     pub fn deactivate_sponsorship(env: Env, sponsor: Address) -> Result<(), PermissionError> {
         sponsorship::deactivate(&env, &sponsor)
+    }
+
+    /// Reactivate a previously deactivated gas sponsorship policy without
+    /// overwriting its remaining transaction count or balance.
+    pub fn reactivate_sponsorship(env: Env, sponsor: Address) -> Result<(), PermissionError> {
+        sponsorship::reactivate_sponsorship(&env, &sponsor)
+    }
+
+    /// Update the per-transaction fee cap and add to the remaining sponsored
+    /// transaction count for `sponsor`'s policy without resetting balance or
+    /// active status.
+    pub fn update_sponsorship_limits(
+        env: Env,
+        sponsor: Address,
+        max_fee_per_tx_stroops: i128,
+        additional_tx_count: u32,
+    ) -> Result<(), PermissionError> {
+        sponsorship::update_sponsorship_limits(
+            &env,
+            &sponsor,
+            max_fee_per_tx_stroops,
+            additional_tx_count,
+        )
     }
 
     /// Withdraw `amount` of unspent `token` from `sponsor`'s escrowed
@@ -6784,16 +6863,17 @@ impl PermissionsContract {
             .ok_or(PermissionError::PermissionNotFound)?;
 
         let current_ledger = env.ledger().sequence();
-        if current_ledger.saturating_sub(record.expires_at_ledger)
-            <= PRUNE_EXPIRATION_THRESHOLD_LEDGERS
-        {
+        let effective_expiry = Self::effective_expiry(&env, &record);
+        if current_ledger.saturating_sub(effective_expiry) <= PRUNE_EXPIRATION_THRESHOLD_LEDGERS {
             return Ok(false);
         }
 
         // Delete primary permission record from persistent storage
         env.storage().persistent().remove(&key);
 
-        // Clean up secondary persistent storage entries associated with this permission
+        // Clean up secondary persistent storage entries associated with this permission.
+        // Note: `DataKey::RecurringQuota(owner, delegate)` is intentionally preserved
+        // so lifetime caps survive revoke/prune cycles (see docs/architecture/contracts.md).
         env.storage()
             .persistent()
             .remove(&DataKey::PendingDecrement(owner.clone(), delegate.clone()));
@@ -6808,15 +6888,52 @@ impl PermissionsContract {
             .remove(&DataKey::MerchantAllowlist(owner.clone(), delegate.clone()));
         env.storage()
             .persistent()
-            .remove(&DataKey::RelayerNonce(owner.clone(), delegate.clone()));
-        // Clean up all channel nonce lanes (0..=255)
-        for channel_id in 0u32..=255 {
-            env.storage().persistent().remove(&DataKey::ChannelNonce(
+            .remove(&DataKey::TimeWindowRestriction(
                 owner.clone(),
                 delegate.clone(),
-                channel_id,
             ));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::PermissionScope(owner.clone(), delegate.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::ExecutionEpoch(owner.clone(), delegate.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Hierarchy(owner.clone(), delegate.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::Children(owner.clone(), delegate.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::RollingWindowState(
+                owner.clone(),
+                delegate.clone(),
+            ));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::UsageStats(owner.clone(), delegate.clone()));
+        env.storage()
+            .persistent()
+            .remove(&DataKey::RelayerNonce(owner.clone(), delegate.clone()));
+
+        // Clean up only the channel nonce lanes tracked as active for this pair.
+        let active_channels_key = DataKey::ActiveChannels(owner.clone(), delegate.clone());
+        if let Some(active_channels) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<u32>>(&active_channels_key)
+        {
+            for channel_id in active_channels.iter() {
+                env.storage().persistent().remove(&DataKey::ChannelNonce(
+                    owner.clone(),
+                    delegate.clone(),
+                    channel_id,
+                ));
+            }
+            env.storage().persistent().remove(&active_channels_key);
         }
+
         env.storage()
             .persistent()
             .remove(&DataKey::LastSpendLedger(owner.clone(), delegate.clone()));
@@ -6840,6 +6957,25 @@ impl PermissionsContract {
                 env.storage().persistent().remove(&user_perms_key);
             } else {
                 env.storage().persistent().set(&user_perms_key, &delegates);
+            }
+        }
+
+        // Remove owner from delegate's reverse permissions index
+        let delegate_perms_key = DataKey::DelegatePermissions(delegate.clone());
+        if let Some(mut owners) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, Vec<Address>>(&delegate_perms_key)
+        {
+            if let Some(index) = owners.first_index_of(&owner) {
+                owners.remove(index);
+                if owners.is_empty() {
+                    env.storage().persistent().remove(&delegate_perms_key);
+                } else {
+                    env.storage()
+                        .persistent()
+                        .set(&delegate_perms_key, &owners);
+                }
             }
         }
 
@@ -7363,7 +7499,10 @@ impl PermissionsContract {
     ) {
         let scope_key = DataKey::PermissionScope(owner.clone(), delegate.clone());
         match scope {
-            Some(s) => env.storage().persistent().set(&scope_key, &s),
+            Some(s) => {
+                env.storage().persistent().set(&scope_key, &s);
+                extend_persistent_ttl_if_needed(env, &scope_key);
+            }
             None => {
                 if env.storage().persistent().has(&scope_key) {
                     env.storage().persistent().remove(&scope_key);
@@ -8023,7 +8162,7 @@ mod ttl_guard_tests {
 
         // Get initial instance TTL
         let initial_ttl = env.as_contract(&contract_id, || {
-            env.storage().instance().get_ttl(&DataKey::Admin)
+            env.storage().instance().get_ttl()
         });
         assert!(initial_ttl >= INSTANCE_TTL_THRESHOLD);
 
@@ -8033,7 +8172,7 @@ mod ttl_guard_tests {
 
         // Verify TTL is now below threshold
         let ttl_before = env.as_contract(&contract_id, || {
-            env.storage().instance().get_ttl(&DataKey::Admin)
+            env.storage().instance().get_ttl()
         });
         assert!(ttl_before < INSTANCE_TTL_THRESHOLD);
 
@@ -8042,7 +8181,7 @@ mod ttl_guard_tests {
 
         // Verify TTL was bumped
         let ttl_after = env.as_contract(&contract_id, || {
-            env.storage().instance().get_ttl(&DataKey::Admin)
+            env.storage().instance().get_ttl()
         });
         assert!(ttl_after >= INSTANCE_TTL_BUMP);
         assert!(ttl_after > ttl_before);
@@ -8097,6 +8236,7 @@ mod ttl_guard_tests {
         // Verify sweep_expired can transition the child to Expired
         let swept = client
             .try_sweep_expired(&delegate, &child, &owner)
+            .unwrap()
             .unwrap();
         assert!(swept, "sweep_expired should transition child");
     }

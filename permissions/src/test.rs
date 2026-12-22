@@ -6771,12 +6771,14 @@ mod crypto_tests {
 #[cfg(test)]
 mod epoch_reset_and_ttl_tests {
     use crate::{
-        DataKey, Epoch, PermissionRecord, PermissionsContract, PermissionsContractClient,
+        DataKey, Epoch, HierarchyMetadata, PauseMetadata, PermissionError, PermissionMetadata,
+        PermissionRecord, PermissionsContract, PermissionsContractClient, ScopedPermissionConfig,
         PERMISSION_TTL_BUMP, PERMISSION_TTL_THRESHOLD,
     };
     use soroban_sdk::{
+        symbol_short,
         testutils::{storage::Persistent as _, Address as _, Ledger},
-        Address, Env, Vec,
+        Address, BytesN, Env, Vec,
     };
 
     #[test]
@@ -6875,6 +6877,535 @@ mod epoch_reset_and_ttl_tests {
             );
             assert!(quota_ttl >= PERMISSION_TTL_THRESHOLD && quota_ttl >= PERMISSION_TTL_BUMP);
         });
+    }
+
+    // ── Issue #934: prune_expired_permission secondary key cleanup & ActiveChannels ──
+
+    #[test]
+    fn test_prune_expired_permission_cleans_all_secondary_keys_and_active_channels() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let other_owner = Address::generate(&env);
+        let child_delegate = Address::generate(&env);
+        let keeper = Address::generate(&env);
+        let target_contract = Address::generate(&env);
+        let merchant = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        let merchants = Vec::<Address>::new(&env);
+        // Grant expires at ledger 50
+        client.grant(&owner, &delegate, &1_000, &200, &merchants, &50);
+        // A second owner grants to the same delegate so we verify only `owner` is removed from DelegatePermissions
+        client.grant(&other_owner, &delegate, &1_000, &200, &merchants, &200_000);
+        // Configure recurring quota (must be preserved across prune!)
+        client.configure_recurring_quota(&owner, &delegate, &100, &500, &2_000);
+
+        let mut allowlist = Vec::new(&env);
+        allowlist.push_back(merchant.clone());
+        client.set_merchant_allowlist(&owner, &delegate, &true, &allowlist);
+        client.set_time_window_restriction(&owner, &delegate, &8, &18, &0b001_1111);
+
+        let mut funcs = Vec::new(&env);
+        funcs.push_back(symbol_short!("spend"));
+        client.set_permission_scope(
+            &owner,
+            &delegate,
+            &Some(ScopedPermissionConfig {
+                target_contract,
+                allowed_function_symbols: funcs,
+            }),
+        );
+
+        let mut active_channels = Vec::<u32>::new(&env);
+        active_channels.push_back(2u32);
+        active_channels.push_back(7u32);
+
+        let mut children = Vec::<Address>::new(&env);
+        children.push_back(child_delegate);
+
+        // Seed remaining secondary keys and keep everything alive across the ledger jump
+        env.as_contract(&contract_id, || {
+            let p = env.storage().persistent();
+
+            let pending_key = DataKey::PendingDecrement(owner.clone(), delegate.clone());
+            p.set(&pending_key, &10i128);
+
+            let pause_key = DataKey::PauseMetadata(owner.clone(), delegate.clone());
+            p.set(
+                &pause_key,
+                &PauseMetadata {
+                    paused_by: owner.clone(),
+                    reason_code: symbol_short!("test"),
+                    paused_at_ledger: 1,
+                },
+            );
+
+            let meta_key = DataKey::Metadata(owner.clone(), delegate.clone());
+            p.set(
+                &meta_key,
+                &PermissionMetadata {
+                    policy_hash: BytesN::from_array(&env, &[1u8; 32]),
+                    schema: symbol_short!("v1"),
+                },
+            );
+
+            let hierarchy_key = DataKey::Hierarchy(owner.clone(), delegate.clone());
+            p.set(
+                &hierarchy_key,
+                &HierarchyMetadata {
+                    root_owner: owner.clone(),
+                    parent_permission_id: None,
+                    depth_level: 1,
+                },
+            );
+
+            let children_key = DataKey::Children(owner.clone(), delegate.clone());
+            p.set(&children_key, &children);
+
+            let rolling_key = DataKey::RollingWindowState(owner.clone(), delegate.clone());
+            p.set(
+                &rolling_key,
+                &crate::RollingWindowLimit {
+                    window_ledgers: 100,
+                    max_spend_in_window: 500,
+                    current_window_spend: 50,
+                    window_start_ledger: 0,
+                },
+            );
+
+            let stats_key = DataKey::UsageStats(owner.clone(), delegate.clone());
+            p.set(
+                &stats_key,
+                &crate::PermissionUsageStats {
+                    total_spends: 1,
+                    total_spent: 50,
+                    average_spend: 50,
+                    largest_spend: 50,
+                    first_spend_ledger: 1,
+                    last_spend_ledger: 1,
+                },
+            );
+
+            let relayer_nonce_key = DataKey::RelayerNonce(owner.clone(), delegate.clone());
+            p.set(&relayer_nonce_key, &3u64);
+
+            let last_ledger_key = DataKey::LastSpendLedger(owner.clone(), delegate.clone());
+            p.set(&last_ledger_key, &5u32);
+
+            let last_ts_key = DataKey::LastSpendTimestamp(owner.clone(), delegate.clone());
+            p.set(&last_ts_key, &123u64);
+
+            let active_ch_key = DataKey::ActiveChannels(owner.clone(), delegate.clone());
+            p.set(&active_ch_key, &active_channels);
+
+            let ch2 = DataKey::ChannelNonce(owner.clone(), delegate.clone(), 2);
+            let ch7 = DataKey::ChannelNonce(owner.clone(), delegate.clone(), 7);
+            // Seed an untracked channel lane (99) to prove prune does NOT blindly remove 0..=255.
+            let ch99 = DataKey::ChannelNonce(owner.clone(), delegate.clone(), 99);
+            p.set(&ch2, &4u64);
+            p.set(&ch7, &9u64);
+            p.set(&ch99, &1u64);
+
+            let ttl_keys = [
+                pending_key,
+                pause_key,
+                meta_key,
+                hierarchy_key,
+                children_key,
+                rolling_key,
+                stats_key,
+                relayer_nonce_key,
+                last_ledger_key,
+                last_ts_key,
+                active_ch_key,
+                ch2,
+                ch7,
+                ch99,
+                DataKey::Permission(owner.clone(), delegate.clone()),
+                DataKey::MerchantAllowlist(owner.clone(), delegate.clone()),
+                DataKey::TimeWindowRestriction(owner.clone(), delegate.clone()),
+                DataKey::PermissionScope(owner.clone(), delegate.clone()),
+                DataKey::ExecutionEpoch(owner.clone(), delegate.clone()),
+                DataKey::UserPermissions(owner.clone()),
+                DataKey::DelegatePermissions(delegate.clone()),
+                DataKey::RecurringQuota(owner.clone(), delegate.clone()),
+            ];
+
+            env.storage().instance().extend_ttl(1_000_000, 1_000_000);
+            for k in ttl_keys.iter() {
+                p.extend_ttl(k, 1_000_000, 1_000_000);
+            }
+        });
+
+        env.ledger().set_sequence_number(100_051);
+        assert!(client.prune_expired_permission(&owner, &delegate, &keeper));
+
+        env.as_contract(&contract_id, || {
+            let p = env.storage().persistent();
+            assert!(!p.has(&DataKey::Permission(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::PendingDecrement(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::PauseMetadata(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::Metadata(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::MerchantAllowlist(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::TimeWindowRestriction(
+                owner.clone(),
+                delegate.clone()
+            )));
+            assert!(!p.has(&DataKey::PermissionScope(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::ExecutionEpoch(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::Hierarchy(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::Children(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::RollingWindowState(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::UsageStats(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::RelayerNonce(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::LastSpendLedger(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::LastSpendTimestamp(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::ActiveChannels(owner.clone(), delegate.clone())));
+            assert!(!p.has(&DataKey::ChannelNonce(owner.clone(), delegate.clone(), 2)));
+            assert!(!p.has(&DataKey::ChannelNonce(owner.clone(), delegate.clone(), 7)));
+            assert!(!p.has(&DataKey::UserPermissions(owner.clone())));
+
+            // DelegatePermissions removes only `owner` and keeps `other_owner`.
+            let owners: Vec<Address> = p
+                .get(&DataKey::DelegatePermissions(delegate.clone()))
+                .unwrap();
+            assert_eq!(owners.len(), 1);
+            assert_eq!(owners.get(0).unwrap(), other_owner);
+
+            // Untracked channel lane was NOT touched (no 0..=255 blind removal loop).
+            assert!(p.has(&DataKey::ChannelNonce(owner.clone(), delegate.clone(), 99)));
+
+            // RecurringQuota is intentionally preserved per docs/architecture/contracts.md.
+            assert!(p.has(&DataKey::RecurringQuota(owner.clone(), delegate.clone())));
+        });
+    }
+
+    #[test]
+    fn test_prune_expired_permission_removes_empty_delegate_index() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let keeper = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+        client.grant(&owner, &delegate, &500, &100, &Vec::new(&env), &25);
+
+        env.as_contract(&contract_id, || {
+            let p = env.storage().persistent();
+            env.storage().instance().extend_ttl(1_000_000, 1_000_000);
+            p.extend_ttl(
+                &DataKey::Permission(owner.clone(), delegate.clone()),
+                1_000_000,
+                1_000_000,
+            );
+            p.extend_ttl(&DataKey::UserPermissions(owner.clone()), 1_000_000, 1_000_000);
+            p.extend_ttl(
+                &DataKey::DelegatePermissions(delegate.clone()),
+                1_000_000,
+                1_000_000,
+            );
+            p.extend_ttl(
+                &DataKey::ExecutionEpoch(owner.clone(), delegate.clone()),
+                1_000_000,
+                1_000_000,
+            );
+        });
+
+        env.ledger().set_sequence_number(100_026);
+        assert!(client.prune_expired_permission(&owner, &delegate, &keeper));
+
+        env.as_contract(&contract_id, || {
+            let p = env.storage().persistent();
+            assert!(!p.has(&DataKey::DelegatePermissions(delegate.clone())));
+            assert!(!p.has(&DataKey::ActiveChannels(owner.clone(), delegate.clone())));
+        });
+    }
+
+    #[test]
+    fn test_prune_expired_permission_uses_effective_expiry_from_parent() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let root_owner = Address::generate(&env);
+        let parent_delegate = Address::generate(&env);
+        let child_delegate = Address::generate(&env);
+        let keeper = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+        let merchants = Vec::<Address>::new(&env);
+
+        // Parent expires at ledger 50.
+        client.grant(&root_owner, &parent_delegate, &1_000, &200, &merchants, &50);
+        // Child expires at ledger 500_000, but effective expiry is capped by parent (50).
+        client.grant_child(
+            &root_owner,
+            &parent_delegate,
+            &child_delegate,
+            &500,
+            &100,
+            &merchants,
+            &500_000,
+        );
+
+        env.as_contract(&contract_id, || {
+            let p = env.storage().persistent();
+            env.storage().instance().extend_ttl(1_000_000, 1_000_000);
+            p.extend_ttl(
+                &DataKey::Permission(root_owner.clone(), parent_delegate.clone()),
+                1_000_000,
+                1_000_000,
+            );
+            p.extend_ttl(
+                &DataKey::Permission(parent_delegate.clone(), child_delegate.clone()),
+                1_000_000,
+                1_000_000,
+            );
+        });
+
+        // At 100_050: exactly threshold ledgers past effective expiry (50) -> not yet prunable.
+        env.ledger().set_sequence_number(100_050);
+        assert!(!client.prune_expired_permission(&parent_delegate, &child_delegate, &keeper));
+
+        // At 100_051: past effective expiry + threshold, even though child's raw expiry is 500_000.
+        env.ledger().set_sequence_number(100_051);
+        assert!(client.prune_expired_permission(&parent_delegate, &child_delegate, &keeper));
+        assert_eq!(
+            client.try_get_permission(&parent_delegate, &child_delegate),
+            Err(Ok(PermissionError::PermissionNotFound))
+        );
+    }
+
+    // ── Issue #935: Block config edits on revoked/expired permissions & TTL bumps ──
+
+    #[test]
+    fn test_config_setters_reject_revoked_and_expired_permissions() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let revoked_delegate = Address::generate(&env);
+        let swept_delegate = Address::generate(&env);
+        let ledger_expired_delegate = Address::generate(&env);
+        let caller = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let target_contract = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        let empty = Vec::<Address>::new(&env);
+        client.grant(&owner, &revoked_delegate, &1_000, &100, &empty, &1_000);
+        client.revoke(&owner, &revoked_delegate);
+
+        client.grant(&owner, &swept_delegate, &1_000, &100, &empty, &50);
+        client.grant(
+            &owner,
+            &ledger_expired_delegate,
+            &1_000,
+            &100,
+            &empty,
+            &50,
+        );
+
+        env.ledger().set_sequence_number(60);
+        assert!(client.sweep_expired(&owner, &swept_delegate, &caller));
+
+        let mut merchants = Vec::new(&env);
+        merchants.push_back(merchant);
+        let mut funcs = Vec::new(&env);
+        funcs.push_back(symbol_short!("spend"));
+        let scope = Some(ScopedPermissionConfig {
+            target_contract,
+            allowed_function_symbols: funcs,
+        });
+
+        // Revoked -> Unauthorized
+        assert_eq!(
+            client.try_set_merchant_allowlist(&owner, &revoked_delegate, &true, &merchants),
+            Err(Ok(PermissionError::Unauthorized))
+        );
+        assert_eq!(
+            client.try_set_time_window_restriction(&owner, &revoked_delegate, &9, &17, &0x7F),
+            Err(Ok(PermissionError::Unauthorized))
+        );
+        assert_eq!(
+            client.try_set_permission_scope(&owner, &revoked_delegate, &scope),
+            Err(Ok(PermissionError::Unauthorized))
+        );
+
+        // Explicitly Expired -> Expired
+        assert_eq!(
+            client.try_set_merchant_allowlist(&owner, &swept_delegate, &true, &merchants),
+            Err(Ok(PermissionError::Expired))
+        );
+        assert_eq!(
+            client.try_set_time_window_restriction(&owner, &swept_delegate, &9, &17, &0x7F),
+            Err(Ok(PermissionError::Expired))
+        );
+        assert_eq!(
+            client.try_set_permission_scope(&owner, &swept_delegate, &scope),
+            Err(Ok(PermissionError::Expired))
+        );
+
+        // Ledger-expired (not yet swept) -> Expired
+        assert_eq!(
+            client.try_set_merchant_allowlist(&owner, &ledger_expired_delegate, &true, &merchants),
+            Err(Ok(PermissionError::Expired))
+        );
+        assert_eq!(
+            client.try_set_time_window_restriction(&owner, &ledger_expired_delegate, &9, &17, &0x7F),
+            Err(Ok(PermissionError::Expired))
+        );
+        assert_eq!(
+            client.try_set_permission_scope(&owner, &ledger_expired_delegate, &scope),
+            Err(Ok(PermissionError::Expired))
+        );
+
+        // Ensure no persistent keys were written for any rejected call.
+        env.as_contract(&contract_id, || {
+            let p = env.storage().persistent();
+            for d in [revoked_delegate, swept_delegate, ledger_expired_delegate] {
+                assert!(!p.has(&DataKey::MerchantAllowlist(owner.clone(), d.clone())));
+                assert!(!p.has(&DataKey::TimeWindowRestriction(owner.clone(), d.clone())));
+                assert!(!p.has(&DataKey::PermissionScope(owner.clone(), d)));
+            }
+        });
+    }
+
+    #[test]
+    fn test_config_setters_extend_persistent_ttl_and_respect_parent_expiry() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let child = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let target_contract = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+        let empty = Vec::<Address>::new(&env);
+
+        client.grant(&owner, &delegate, &1_000, &200, &empty, &100);
+        client.grant_child(&owner, &delegate, &child, &500, &100, &empty, &1_000);
+
+        let mut merchants = Vec::new(&env);
+        merchants.push_back(merchant);
+        let mut funcs = Vec::new(&env);
+        funcs.push_back(symbol_short!("spend"));
+        let scope = Some(ScopedPermissionConfig {
+            target_contract,
+            allowed_function_symbols: funcs,
+        });
+
+        client.set_merchant_allowlist(&owner, &delegate, &true, &merchants);
+        client.set_time_window_restriction(&owner, &delegate, &8, &18, &0b001_1111);
+        client.set_permission_scope(&owner, &delegate, &scope);
+
+        env.as_contract(&contract_id, || {
+            let p = env.storage().persistent();
+            assert!(
+                p.get_ttl(&DataKey::MerchantAllowlist(owner.clone(), delegate.clone()))
+                    >= PERMISSION_TTL_THRESHOLD
+            );
+            assert!(
+                p.get_ttl(&DataKey::TimeWindowRestriction(owner.clone(), delegate.clone()))
+                    >= PERMISSION_TTL_THRESHOLD
+            );
+            assert!(
+                p.get_ttl(&DataKey::PermissionScope(owner.clone(), delegate.clone()))
+                    >= PERMISSION_TTL_THRESHOLD
+            );
+        });
+
+        // After parent expires at 100, child is effectively expired even though raw expiry is 1_000.
+        env.ledger().set_sequence_number(100);
+        assert_eq!(
+            client.try_set_merchant_allowlist(&delegate, &child, &true, &merchants),
+            Err(Ok(PermissionError::Expired))
+        );
+        assert_eq!(
+            client.try_set_time_window_restriction(&delegate, &child, &8, &18, &0b001_1111),
+            Err(Ok(PermissionError::Expired))
+        );
+        assert_eq!(
+            client.try_set_permission_scope(&delegate, &child, &scope),
+            Err(Ok(PermissionError::Expired))
+        );
+    }
+
+    // ── Issue #936: unfreeze_relayer removal, admin/config getters, propose_admin guard ──
+
+    #[test]
+    fn test_unfreeze_relayer_removes_instance_key() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let relayer = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+        client.set_admin(&admin);
+
+        client.freeze_relayer(&admin, &relayer);
+        env.as_contract(&contract_id, || {
+            assert!(env
+                .storage()
+                .instance()
+                .has(&DataKey::FrozenRelayer(relayer.clone())));
+        });
+
+        assert!(client.unfreeze_relayer(&admin, &relayer));
+        assert!(!client.is_relayer_frozen(&relayer));
+        env.as_contract(&contract_id, || {
+            assert!(!env
+                .storage()
+                .instance()
+                .has(&DataKey::FrozenRelayer(relayer.clone())));
+        });
+    }
+
+    #[test]
+    fn test_admin_and_config_getters_and_propose_same_admin_rejected() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let admin = Address::generate(&env);
+        let new_admin = Address::generate(&env);
+
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        assert_eq!(client.get_admin(), None);
+        assert_eq!(client.get_pending_admin(), None);
+        assert!(!client.get_allow_self_delegation());
+
+        client.set_admin(&admin);
+        assert_eq!(client.get_admin(), Some(admin.clone()));
+        assert_eq!(client.get_pending_admin(), None);
+
+        // Proposing the current admin must be rejected with InvalidParam.
+        assert_eq!(
+            client.try_propose_admin(&admin, &admin),
+            Err(Ok(PermissionError::InvalidParam))
+        );
+        assert_eq!(client.get_pending_admin(), None);
+
+        client.propose_admin(&admin, &new_admin);
+        assert_eq!(client.get_pending_admin(), Some(new_admin.clone()));
+
+        client.accept_admin(&new_admin);
+        assert_eq!(client.get_admin(), Some(new_admin.clone()));
+        assert_eq!(client.get_pending_admin(), None);
+
+        client.set_allow_self_delegation(&new_admin, &true);
+        assert!(client.get_allow_self_delegation());
+        client.set_allow_self_delegation(&new_admin, &false);
+        assert!(!client.get_allow_self_delegation());
     }
 }
 
