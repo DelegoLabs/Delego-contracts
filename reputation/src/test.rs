@@ -3406,7 +3406,7 @@ fn setup_review_commitment(
     Address,
     Address,
 ) {
-    let (client, _admin) = setup(env);
+    let (client, admin) = setup(env);
     let contract_id = client.address.clone();
     let buyer = Address::generate(env);
     let seller = Address::generate(env);
@@ -3415,6 +3415,7 @@ fn setup_review_commitment(
         MockEscrowContract,
         (buyer.clone(), seller.clone(), token.clone()),
     );
+    client.set_authorized_escrow_contract(&admin, &escrow_contract);
     (client, contract_id, escrow_contract, buyer, seller)
 }
 
