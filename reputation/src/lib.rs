@@ -5006,6 +5006,27 @@ impl ReputationContract {
         arbitration::has_voted(&env, dispute_id, &arbiter)
     }
 
+    /// Read the arbiter panel configured for a dispute.
+    pub fn get_arbitration_panel(
+        env: Env,
+        dispute_id: u64,
+    ) -> Result<Vec<Address>, ReputationError> {
+        arbitration::get_panel(&env, dispute_id)
+    }
+
+    /// Read the current arbiter assignment for a dispute.
+    pub fn get_arbitration_assignment(
+        env: Env,
+        dispute_id: u64,
+    ) -> Result<DisputeAssignment, ReputationError> {
+        arbitration::get_assignment(&env, dispute_id)
+    }
+
+    /// Read an arbiter's lifetime inactivity strike count.
+    pub fn get_arbiter_penalty_count(env: Env, arbiter: Address) -> u32 {
+        arbitration::get_penalty_count(&env, &arbiter)
+    }
+
     /// Apply an overdue arbiter's penalty and reassign the dispute. Callable
     /// by anyone, but the caller is authenticated like other cleanup paths.
     pub fn check_arbitration_deadline(

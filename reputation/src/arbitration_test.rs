@@ -326,3 +326,95 @@ fn tally_read_extends_persistent_ttl() {
     assert!(after > before);
     assert!(after >= crate::PERSISTENT_BUMP_AMOUNT);
 }
+
+#[test]
+fn penalized_arbiter_cannot_vote() {
+    let env = Env::default();
+    let s = setup(&env);
+    let dispute_id = 23u64;
+    let start_ledger = env.ledger().sequence();
+    s.client.initialize_arbitration_panel(
+        &s.admin,
+        &dispute_id,
+        &s.arbiters,
+        &s.arbiters.get(0).unwrap(),
+    );
+
+    env.ledger()
+        .set_sequence_number(start_ledger + ARBITER_DEADLINE_LEDGERS + 1);
+    assert!(s.client.check_arbitration_deadline(&s.caller, &dispute_id));
+    assert_eq!(
+        s.client
+            .get_arbiter_penalty_count(&s.arbiters.get(0).unwrap()),
+        1
+    );
+
+    assert_eq!(
+        s.client.try_cast_arbitration_vote(
+            &s.arbiters.get(0).unwrap(),
+            &dispute_id,
+            &crate::VoteOutcome::ForBuyer
+        ),
+        Err(Ok(ReputationError::Unauthorized))
+    );
+    assert!(!s
+        .client
+        .has_arbitration_voted(&dispute_id, &s.arbiters.get(0).unwrap()));
+}
+
+#[test]
+fn non_finalizing_vote_by_assigned_arbiter_advances_assignment() {
+    let env = Env::default();
+    let s = setup(&env);
+    let dispute_id = 29u64;
+    let start_ledger = env.ledger().sequence();
+    s.client.initialize_arbitration_panel(
+        &s.admin,
+        &dispute_id,
+        &s.arbiters,
+        &s.arbiters.get(0).unwrap(),
+    );
+
+    // Confirm read getters on initial state.
+    assert_eq!(s.client.get_arbitration_panel(&dispute_id), s.arbiters);
+    assert_eq!(
+        s.client
+            .get_arbitration_assignment(&dispute_id)
+            .assigned_arbiter,
+        s.arbiters.get(0).unwrap()
+    );
+    assert_eq!(
+        s.client
+            .get_arbiter_penalty_count(&s.arbiters.get(0).unwrap()),
+        0
+    );
+
+    // Arbiter 0 votes before deadline -> assignment should advance to arbiter 1.
+    let vote_ledger = start_ledger + 10;
+    env.ledger().set_sequence_number(vote_ledger);
+    s.client.cast_arbitration_vote(
+        &s.arbiters.get(0).unwrap(),
+        &dispute_id,
+        &crate::VoteOutcome::ForBuyer,
+    );
+
+    let assignment = s.client.get_arbitration_assignment(&dispute_id);
+    assert_eq!(assignment.assigned_arbiter, s.arbiters.get(1).unwrap());
+    assert_eq!(assignment.assigned_ledger, vote_ledger);
+
+    // Deadline enforcement still works for the newly assigned arbiter 1.
+    env.ledger()
+        .set_sequence_number(vote_ledger + ARBITER_DEADLINE_LEDGERS + 1);
+    assert!(s.client.check_arbitration_deadline(&s.caller, &dispute_id));
+    assert_eq!(
+        s.client
+            .get_arbiter_penalty_count(&s.arbiters.get(1).unwrap()),
+        1
+    );
+    assert_eq!(
+        s.client
+            .get_arbitration_assignment(&dispute_id)
+            .assigned_arbiter,
+        s.arbiters.get(2).unwrap()
+    );
+}

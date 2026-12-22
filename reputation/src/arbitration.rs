@@ -196,6 +196,14 @@ pub fn cast_vote(
         return Err(ReputationError::AppealAlreadyVoted);
     }
 
+    if env
+        .storage()
+        .persistent()
+        .has(&ArbiterKey::Penalized(dispute_id, arbiter.clone()))
+    {
+        return Err(ReputationError::Unauthorized);
+    }
+
     let mut tally: ArbiterTally =
         get(env, &ArbiterKey::Tally(dispute_id)).ok_or(ReputationError::EntityNotFound)?;
     if tally.finalized {
@@ -227,6 +235,36 @@ pub fn cast_vote(
         tally.finalized = true;
     }
     set(env, &ArbiterKey::Tally(dispute_id), &tally);
+
+    // If the currently assigned arbiter voted before finalization, advance
+    // the assignment to the next unvoted, unpenalized panel member so the
+    // deadline mechanism keeps progressing.
+    if !buyer_wins {
+        if let Some(assignment) =
+            get::<DisputeAssignment>(env, &ArbiterKey::Assignment(dispute_id))
+        {
+            if &assignment.assigned_arbiter == arbiter {
+                if let Some(next_arbiter) = panel.iter().find(|candidate| {
+                    candidate != arbiter
+                        && !has_voted(env, dispute_id, candidate)
+                        && !env
+                            .storage()
+                            .persistent()
+                            .has(&ArbiterKey::Penalized(dispute_id, candidate.clone()))
+                }) {
+                    set(
+                        env,
+                        &ArbiterKey::Assignment(dispute_id),
+                        &DisputeAssignment {
+                            dispute_id,
+                            assigned_arbiter: next_arbiter,
+                            assigned_ledger: env.ledger().sequence(),
+                        },
+                    );
+                }
+            }
+        }
+    }
 
     env.events().publish(
         (
@@ -268,6 +306,22 @@ pub fn has_voted(env: &Env, dispute_id: u64, arbiter: &Address) -> bool {
     let key = ArbiterKey::Voter(dispute_id, arbiter.clone());
     let voted: Option<bool> = get(env, &key);
     voted.unwrap_or(false)
+}
+
+/// Read the panel of arbiters assigned to a dispute.
+pub fn get_panel(env: &Env, dispute_id: u64) -> Result<Vec<Address>, ReputationError> {
+    get(env, &ArbiterKey::Panel(dispute_id)).ok_or(ReputationError::EntityNotFound)
+}
+
+/// Read the current arbiter assignment for a dispute.
+pub fn get_assignment(env: &Env, dispute_id: u64) -> Result<DisputeAssignment, ReputationError> {
+    get(env, &ArbiterKey::Assignment(dispute_id)).ok_or(ReputationError::EntityNotFound)
+}
+
+/// Read an arbiter's lifetime inactivity penalty strike count.
+pub fn get_penalty_count(env: &Env, arbiter: &Address) -> u32 {
+    let count: Option<u32> = get(env, &ArbiterKey::PenaltyCount(arbiter.clone()));
+    count.unwrap_or(0)
 }
 
 /// Apply an inactivity strike and reassign an overdue dispute.
