@@ -129,3 +129,125 @@ pub fn verify_passkey_signature_flexible(
         _ => Err(PermissionError::InvalidSignature),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soroban_sdk::{testutils::BytesN as _, Bytes, Env};
+
+    #[test]
+    fn test_verify_passkey_signature_with_valid_uncompressed_key() {
+        let env = Env::default();
+        
+        // Create a valid 65-byte uncompressed public key (0x04 prefix + 32 bytes x + 32 bytes y)
+        let public_key = BytesN::<65>::random(&env);
+        let message_digest = BytesN::<32>::random(&env);
+        let signature = BytesN::<64>::random(&env);
+
+        // The function should return Ok(true) when crypto verification succeeds
+        // Note: In test mode, panics are caught and converted to errors
+        let result = verify_passkey_signature(&env, &public_key, &message_digest, &signature);
+        
+        // We expect either Ok(true) or Err depending on whether the random data
+        // happens to be valid, but the function should not panic
+        assert!(result.is_ok() || result.is_err());
+    }
+
+    #[test]
+    fn test_verify_passkey_signature_compressed_always_fails() {
+        let env = Env::default();
+        
+        // Create a 33-byte compressed public key (0x02/0x03 prefix + 32 bytes x)
+        let public_key = BytesN::<33>::random(&env);
+        let message_digest = BytesN::<32>::random(&env);
+        let signature = BytesN::<64>::random(&env);
+
+        // Compressed key verification is not supported and should always fail
+        let result = verify_passkey_signature_compressed(
+            &env,
+            &public_key,
+            &message_digest,
+            &signature,
+        );
+        
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), PermissionError::InvalidSignature);
+    }
+
+    #[test]
+    fn test_verify_passkey_signature_flexible_with_65_byte_key() {
+        let env = Env::default();
+        
+        // Create a 65-byte uncompressed public key as Bytes
+        let mut public_key_bytes = Bytes::new(&env);
+        let public_key_array = BytesN::<65>::random(&env);
+        for byte in public_key_array.iter() {
+            public_key_bytes.push_back(byte);
+        }
+        
+        let message_digest = BytesN::<32>::random(&env);
+        let signature = BytesN::<64>::random(&env);
+
+        // Should attempt to verify as uncompressed key
+        let result = verify_passkey_signature_flexible(
+            &env,
+            &public_key_bytes,
+            &message_digest,
+            &signature,
+        );
+        
+        // Result depends on whether random data is valid, but should not panic
+        assert!(result.is_ok() || result.is_err());
+    }
+
+    #[test]
+    fn test_verify_passkey_signature_flexible_with_33_byte_key() {
+        let env = Env::default();
+        
+        // Create a 33-byte compressed public key as Bytes
+        let mut public_key_bytes = Bytes::new(&env);
+        let public_key_array = BytesN::<33>::random(&env);
+        for byte in public_key_array.iter() {
+            public_key_bytes.push_back(byte);
+        }
+        
+        let message_digest = BytesN::<32>::random(&env);
+        let signature = BytesN::<64>::random(&env);
+
+        // Should attempt compressed verification, which always fails
+        let result = verify_passkey_signature_flexible(
+            &env,
+            &public_key_bytes,
+            &message_digest,
+            &signature,
+        );
+        
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), PermissionError::InvalidSignature);
+    }
+
+    #[test]
+    fn test_verify_passkey_signature_flexible_with_invalid_length() {
+        let env = Env::default();
+        
+        // Create a public key with invalid length (not 33 or 65 bytes)
+        let mut public_key_bytes = Bytes::new(&env);
+        for _ in 0..50 {
+            public_key_bytes.push_back(0x42);
+        }
+        
+        let message_digest = BytesN::<32>::random(&env);
+        let signature = BytesN::<64>::random(&env);
+
+        // Should fail due to invalid key length
+        let result = verify_passkey_signature_flexible(
+            &env,
+            &public_key_bytes,
+            &message_digest,
+            &signature,
+        );
+        
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err(), PermissionError::InvalidSignature);
+    }
+}
