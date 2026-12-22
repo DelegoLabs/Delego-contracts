@@ -36,6 +36,8 @@ mod appeals_test;
 mod attestation_test;
 #[cfg(test)]
 mod blinded_review_test;
+#[cfg(test)]
+mod dispute_penalty_test;
 pub mod flags;
 #[cfg(test)]
 mod fraud_report_test;
@@ -691,6 +693,10 @@ pub enum ReputationError {
     /// The review attestation could not be verified or consumed by the
     /// configured marketplace contract (issue #558).
     ReviewAttestationInvalid = 3048,
+    /// A lost dispute with this `dispute_id` has already been recorded.
+    DuplicateLostDispute = 3049,
+    /// A dispute-free order with this `escrow_id` has already been recorded.
+    DuplicateDisputeFreeEscrow = 3050,
 }
 
 #[cfg(test)]
@@ -1116,6 +1122,18 @@ pub enum ReviewAttestationKey {
     /// Marketplace contract whose review attestations this contract accepts
     /// and consumes when a review is filed. Set by the admin.
     Authority,
+}
+
+/// Replay-protection storage keys for dispute penalty accounting (issue #875).
+///
+/// Kept separate from [`DataKey`] because that enum is at the contract-spec
+/// variant limit.
+#[contracttype]
+pub enum DisputeReplayKey {
+    /// Marks a `dispute_id` whose lost-dispute penalty has already been applied.
+    LostDispute(u64),
+    /// Marks an `escrow_id` already counted toward dispute-free recovery.
+    DisputeFreeEscrow(u64),
 }
 
 /// Maximum basis points value (100.00%), used both for ratings/scores and
@@ -3515,6 +3533,7 @@ impl ReputationContract {
 
     /// Track a lost dispute for a merchant and update exponential penalty.
     /// Doubles the penalty multiplier for each consecutive loss (up to 16x).
+    /// Callable only by the contract admin or the configured fraud authority.
     pub fn record_lost_dispute(
         env: Env,
         caller: Address,
@@ -3522,9 +3541,17 @@ impl ReputationContract {
         dispute_id: u64,
     ) -> Result<(), ReputationError> {
         caller.require_auth();
-        let admin = Self::require_admin(&env)?;
-        if caller != admin {
+        let is_admin = Self::require_caller_is_admin(&env, &caller).is_ok();
+        let is_fraud_auth = Self::get_fraud_authority(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_admin && !is_fraud_auth {
             return Err(ReputationError::Unauthorized);
+        }
+
+        let replay_key = DisputeReplayKey::LostDispute(dispute_id);
+        if env.storage().persistent().has(&replay_key) {
+            return Err(ReputationError::DuplicateLostDispute);
         }
 
         let penalty_key = DataKey::DisputePenalty(merchant.clone());
@@ -3559,20 +3586,53 @@ impl ReputationContract {
             PERSISTENT_BUMP_AMOUNT,
         );
 
+        env.storage().persistent().set(&replay_key, &true);
+        env.storage().persistent().extend_ttl(
+            &replay_key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        env.events().publish(
+            (symbol_short!("reput"), symbol_short!("disp_pen"), merchant),
+            (
+                dispute_id,
+                penalty_record.consecutive_lost_disputes,
+                penalty_record.active_penalty_multiplier,
+            ),
+        );
+
         Ok(())
     }
 
     /// Record a successful (dispute-free) order to progress toward penalty recovery.
     /// After 20 consecutive dispute-free orders, the penalty multiplier resets.
+    /// Callable only by the contract admin or the configured fraud authority.
     pub fn record_dispute_free_order(
         env: Env,
+        caller: Address,
         merchant: Address,
         escrow_id: u64,
     ) -> Result<(), ReputationError> {
+        caller.require_auth();
+        let is_admin = Self::require_caller_is_admin(&env, &caller).is_ok();
+        let is_fraud_auth = Self::get_fraud_authority(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_admin && !is_fraud_auth {
+            return Err(ReputationError::Unauthorized);
+        }
+
+        let replay_key = DisputeReplayKey::DisputeFreeEscrow(escrow_id);
+        if env.storage().persistent().has(&replay_key) {
+            return Err(ReputationError::DuplicateDisputeFreeEscrow);
+        }
+
         let free_count_key = DataKey::DisputeFreeOrderCount(merchant.clone());
         let mut count: u32 = env.storage().persistent().get(&free_count_key).unwrap_or(0);
 
         count = count.saturating_add(1);
+        let mut reset_applied = false;
 
         // Check if recovery threshold reached
         if algorithm::should_reset_dispute_penalty(count, DISPUTE_FREE_RESET_THRESHOLD) {
@@ -3603,6 +3663,7 @@ impl ReputationContract {
 
             // Reset dispute-free counter
             count = 0;
+            reset_applied = true;
         }
 
         env.storage().persistent().set(&free_count_key, &count);
@@ -3610,6 +3671,18 @@ impl ReputationContract {
             &free_count_key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
+        );
+
+        env.storage().persistent().set(&replay_key, &true);
+        env.storage().persistent().extend_ttl(
+            &replay_key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        env.events().publish(
+            (symbol_short!("reput"), symbol_short!("disp_ok"), merchant),
+            (escrow_id, count, reset_applied),
         );
 
         Ok(())

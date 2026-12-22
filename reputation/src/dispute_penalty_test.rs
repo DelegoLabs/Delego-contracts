@@ -142,3 +142,52 @@ fn fraud_authority_is_still_subject_to_replay_protection() {
         Err(Ok(ReputationError::DuplicateLostDispute))
     );
 }
+
+#[test]
+fn unauthorized_caller_cannot_record_dispute_free_order() {
+    let s = setup();
+    let intruder = Address::generate(&s.env);
+
+    assert_eq!(
+        s.client
+            .try_record_dispute_free_order(&intruder, &s.merchant, &1u64),
+        Err(Ok(ReputationError::Unauthorized))
+    );
+}
+
+#[test]
+fn replaying_escrow_id_in_dispute_free_order_is_rejected() {
+    let s = setup();
+
+    s.client
+        .record_dispute_free_order(&s.admin, &s.merchant, &50u64);
+
+    assert_eq!(
+        s.client
+            .try_record_dispute_free_order(&s.admin, &s.merchant, &50u64),
+        Err(Ok(ReputationError::DuplicateDisputeFreeEscrow))
+    );
+}
+
+#[test]
+fn twenty_distinct_dispute_free_orders_reset_penalty() {
+    let s = setup();
+    let authority = Address::generate(&s.env);
+    s.client.set_fraud_authority(&s.admin, &authority);
+
+    s.client
+        .record_lost_dispute(&authority, &s.merchant, &1u64);
+    assert_eq!(
+        s.client.get_dispute_penalty(&s.merchant).active_penalty_multiplier,
+        2
+    );
+
+    for escrow_id in 1..=20u64 {
+        s.client
+            .record_dispute_free_order(&authority, &s.merchant, &escrow_id);
+    }
+
+    let penalty = s.client.get_dispute_penalty(&s.merchant);
+    assert_eq!(penalty.consecutive_lost_disputes, 0);
+    assert_eq!(penalty.active_penalty_multiplier, 1);
+}
