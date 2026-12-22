@@ -4735,7 +4735,7 @@ fn test_remove_delegation_keepers_requires_owner_auth() {
     client.set_delegation_keepers(&id, &primary, &secondary);
 
     let other = Address::generate(&env);
-    let result = client.try_remove_delegation_keepers(&id, &other);
+    let result = client.try_remove_delegation_keepers(&id);
     assert_eq!(result, Err(Ok(DelegationError::NotAuthorized)));
 }
 
@@ -4763,11 +4763,12 @@ fn test_resolve_execution_keeper_rejects_expired_delegation() {
 
     let label = Symbol::new(&env, "Expired_Keepers");
     let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100);
-    env.ledger().set_sequence_number(200);
 
     let primary = Address::generate(&env);
     let secondary = Address::generate(&env);
     client.set_delegation_keepers(&id, &primary, &secondary);
+
+    env.ledger().set_sequence_number(200);
 
     let result = client.try_resolve_execution_keeper(&id);
     assert_eq!(result, Err(Ok(DelegationError::Expired)));
@@ -4809,4 +4810,6 @@ fn test_resolve_execution_keeper_still_works_after_clearing_keepers() {
     // Now resolve_execution_keeper should return KeepersNotConfigured
     let result = client.try_resolve_execution_keeper(&id);
     assert_eq!(result, Err(Ok(DelegationError::KeepersNotConfigured)));
+}
+
 }
