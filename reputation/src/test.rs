@@ -3542,11 +3542,11 @@ fn submit_verified_review_updates_snapshot_and_emits_checkpoint_event() {
     client.submit_verified_review(&buyer, &seller, &proof, &80u32);
 
     // Counted exactly once even though it routes through `record_review`.
-    assert_eq!(client.get_snapshot_score(&seller), (80, 1));
+    assert_eq!(client.get_snapshot_score(&seller), (8_000, 1));
     let snap = client.get_reputation_snapshot(&seller).unwrap();
     assert_eq!(snap.merchant, seller);
     assert_eq!(snap.review_count, 1);
-    assert_eq!(snap.cumulative_score, 80);
+    assert_eq!(snap.cumulative_score, 8_000);
     assert_eq!(last_event_is_snapshot_checkpoint(&env, &seller), Some(snap));
 }
 
@@ -3557,18 +3557,18 @@ fn record_review_updates_snapshot_once_and_rejects_duplicates_without_recount() 
     let hash = BytesN::from_array(&env, &[1u8; 32]);
 
     client.record_review(&buyer, &seller, &400u64, &60u32, &hash, &true);
-    assert_eq!(client.get_snapshot_score(&seller), (60, 1));
+    assert_eq!(client.get_snapshot_score(&seller), (6_000, 1));
     assert!(last_event_is_snapshot_checkpoint(&env, &seller).is_some());
 
     // Within the weekly interval the review is buffered, not checkpointed.
     env.ledger().with_mut(|l| l.sequence_number += 10);
     client.record_review(&buyer, &seller, &401u64, &100u32, &hash, &true);
-    assert_eq!(client.get_snapshot_score(&seller), (160, 2));
+    assert_eq!(client.get_snapshot_score(&seller), (16_000, 2));
     assert_eq!(client.get_reputation_snapshot(&seller).unwrap().review_count, 1);
     assert!(last_event_is_snapshot_checkpoint(&env, &seller).is_none());
 
     // A duplicate commitment fails and must not touch the totals.
     let dup = client.try_record_review(&buyer, &seller, &401u64, &20u32, &hash, &true);
     assert_eq!(dup, Err(Ok(ReputationError::DuplicateReviewCommitment)));
-    assert_eq!(client.get_snapshot_score(&seller), (160, 2));
+    assert_eq!(client.get_snapshot_score(&seller), (16_000, 2));
 }

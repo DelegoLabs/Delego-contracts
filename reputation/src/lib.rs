@@ -1827,7 +1827,6 @@ impl ReputationContract {
             env.storage().persistent().set(&rated_key, &rated);
         }
 
-        snapshot::record_review(&env, &entity, rating_bps);
         match history_len_before {
             Some(len_before) => Self::apply_incremental_score_update(&env, &entity, len_before)?,
             None => Self::recompute_score(&env, &entity)?,
@@ -4380,7 +4379,7 @@ impl ReputationContract {
         // Feed the snapshot checkpoint (issue #776). `submit_verified_review`
         // routes through this function, so counting here covers both entry
         // points exactly once; a duplicate commitment errors out above.
-        snapshot::record_review(&env, &merchant, rating);
+        snapshot::record_review(&env, &merchant, rating * BPS_PER_REVIEW_POINT);
         Ok(())
     }
 
