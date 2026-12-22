@@ -8,11 +8,14 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-soroban-sdk = { workspace = true }
+soroban-sdk = { workspace = true, features = ["hazmat"] }
 
 [dev-dependencies]
 soroban-sdk = { workspace = true, features = ["testutils"] }
 ed25519-dalek = "2"
+# Known-answer cross-checks for P-256 point decompression and real passkey
+# signatures. Already resolved transitively via soroban-sdk testutils.
+p256 = { version = "0.13", default-features = false, features = ["arithmetic", "ecdsa"] }
 # Property-based / fuzz-style generation for the spend & allowance-decrement
 # invariant harness (issue #323). Pinned to the version already resolved
 # transitively via soroban-sdk/stellar-xdr in Cargo.lock so no new major
