@@ -1332,6 +1332,12 @@ fn test_freeze_and_unfreeze_entity() {
     assert!(client.is_frozen(&entity));
     client.unfreeze_entity(&admin, &entity);
     assert!(!client.is_frozen(&entity));
+    assert!(env.as_contract(&client.address, || {
+        !env
+            .storage()
+            .persistent()
+            .has(&DataKey::FrozenStatus(entity.clone()))
+    }));
 }
 
 #[test]
@@ -1342,6 +1348,12 @@ fn test_admin_freeze_survives_past_default_persistent_ttl() {
 
     client.freeze_entity(&admin, &entity);
     assert!(client.is_frozen(&entity));
+    let frozen_ttl = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::FrozenStatus(entity.clone()))
+    });
+    assert!(frozen_ttl >= PERSISTENT_BUMP_AMOUNT);
 
     env.as_contract(&client.address, || {
         env.storage()
@@ -1383,6 +1395,12 @@ fn test_auto_freeze_survives_past_default_persistent_ttl() {
         );
     }
     assert!(client.is_frozen(&entity));
+    let frozen_ttl = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::FrozenStatus(entity.clone()))
+    });
+    assert!(frozen_ttl >= PERSISTENT_BUMP_AMOUNT);
 
     env.as_contract(&client.address, || {
         env.storage()
