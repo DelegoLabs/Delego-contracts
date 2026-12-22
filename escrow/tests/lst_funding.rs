@@ -241,3 +241,132 @@ fn partial_refund_lst_split_rejects_bad_ratio() {
         Err(EscrowError::InvalidAmount)
     );
 }
+
+#[test]
+fn funding_with_lst_requires_whitelisted_token() {
+    let f = setup();
+    let non_whitelisted_lst = f.env.register(MockLst, ());
+    MockLstClient::new(&f.env, &non_whitelisted_lst).mint(&f.buyer, &1_000);
+
+    let id = f.client.create(
+        &f.buyer,
+        &f.seller,
+        &f.token,
+        &1_000,
+        &BytesN::from_array(&f.env, &[2; 32]),
+        &10_000,
+        &None::<BytesN<32>>,
+        &None::<soroban_sdk::Symbol>,
+    );
+
+    // Attempting to fund with a non-whitelisted LST should fail
+    assert!(f
+        .client
+        .try_fund_with_lst(&id, &f.buyer, &non_whitelisted_lst, &1_000)
+        .is_err());
+}
+
+#[test]
+fn lst_collateral_handles_rate_appreciation() {
+    let f = setup();
+    let id = f.client.create(
+        &f.buyer,
+        &f.seller,
+        &f.token,
+        &1_000,
+        &BytesN::from_array(&f.env, &[3; 32]),
+        &10_000,
+        &None::<BytesN<32>>,
+        &None::<soroban_sdk::Symbol>,
+    );
+
+    // Fund with LST at initial rate
+    let collateral = f.client.fund_with_lst(&id, &f.buyer, &f.lst, &1_000);
+    assert_eq!(collateral.exchange_rate_snapshot, LST_RATE_SCALE);
+
+    // Simulate rate appreciation (2x)
+    MockLstClient::new(&f.env, &f.lst).set_rate(&(2 * LST_RATE_SCALE));
+
+    // Release and settle
+    assert!(f.client.release(&id, &f.buyer, &f.seller));
+    
+    let settlement = f.client.settle_lst_collateral(&id);
+    // All shares go to merchant since it's a full release
+    assert_eq!(settlement.merchant_shares, 1_000);
+    assert_eq!(settlement.buyer_shares, 0);
+}
+
+#[test]
+fn lst_collateral_handles_rate_depreciation() {
+    let f = setup();
+    let id = f.client.create(
+        &f.buyer,
+        &f.seller,
+        &f.token,
+        &1_000,
+        &BytesN::from_array(&f.env, &[4; 32]),
+        &10_000,
+        &None::<BytesN<32>>,
+        &None::<soroban_sdk::Symbol>,
+    );
+
+    // Fund with LST at initial rate
+    let collateral = f.client.fund_with_lst(&id, &f.buyer, &f.lst, &1_000);
+    assert_eq!(collateral.exchange_rate_snapshot, LST_RATE_SCALE);
+
+    // Simulate rate depreciation (0.5x)
+    MockLstClient::new(&f.env, &f.lst).set_rate(&(LST_RATE_SCALE / 2));
+
+    // Release and settle - merchant still gets all shares despite depreciation
+    assert!(f.client.release(&id, &f.buyer, &f.seller));
+    
+    let settlement = f.client.settle_lst_collateral(&id);
+    assert_eq!(settlement.merchant_shares, 1_000);
+    assert_eq!(settlement.buyer_shares, 0);
+}
+
+#[test]
+fn partial_refund_lst_split_80_20_with_yield() {
+    let env = Env::default();
+    let record = partial_record(&env, 1_000);
+    
+    // Rate increased 1.5x, merchant gets 80% of original value
+    let s = delego_escrow::lst_support::split_pro_rata(
+        &record,
+        (LST_RATE_SCALE * 3) / 2, // 1.5x rate
+        800,
+        1_000,
+    )
+    .unwrap();
+    
+    // Merchant gets 80% of shares (adjusted for rate): 800 / 1.5 ≈ 533
+    // Buyer gets remaining shares plus yield
+    assert_eq!(s.merchant_shares, 533);
+    assert_eq!(s.buyer_shares, 467);
+    assert_eq!(s.merchant_shares + s.buyer_shares, 1_000);
+}
+
+#[test]
+fn cannot_settle_lst_collateral_before_release() {
+    let f = setup();
+    let id = f.client.create(
+        &f.buyer,
+        &f.seller,
+        &f.token,
+        &1_000,
+        &BytesN::from_array(&f.env, &[5; 32]),
+        &10_000,
+        &None::<BytesN<32>>,
+        &None::<soroban_sdk::Symbol>,
+    );
+
+    // Fund with LST
+    f.client.fund_with_lst(&id, &f.buyer, &f.lst, &1_000);
+
+    // Attempting to settle before release should fail
+    assert!(f.client.try_settle_lst_collateral(&id).is_err());
+
+    // After release, settlement should succeed
+    assert!(f.client.release(&id, &f.buyer, &f.seller));
+    assert!(f.client.try_settle_lst_collateral(&id).is_ok());
+}
