@@ -8452,12 +8452,11 @@ impl EscrowContract {
         // tier ladder (issue #328). Succeeds on every successful release.
         update_merchant_volume_and_tier(env, &record.seller, release_amount);
 
-        record.released_amount = record
+        let new_released = record
             .released_amount
             .checked_add(release_amount)
             .ok_or(EscrowError::MathOverflow)?;
-        let total_disbursed = record
-            .released_amount
+        let total_disbursed = new_released
             .checked_add(record.refunded_amount)
             .ok_or(EscrowError::MathOverflow)?;
         let new_remaining = record
@@ -8467,6 +8466,19 @@ impl EscrowContract {
         // Terminal state is reached exactly when the remaining balance hits
         // zero, i.e. `released + refunded == amount`.
         let fully_released = new_remaining == 0;
+        let accrued_yield = if fully_released {
+            let yield_config: Option<YieldConfig> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::EscrowYieldConfig(escrow_id));
+            match yield_config.as_ref() {
+                Some(cfg) => Some(Self::compute_yield(&record, Some(cfg), env)?.0),
+                None => None,
+            }
+        } else {
+            None
+        };
+        record.released_amount = new_released;
         if fully_released {
             record.status = EscrowStatus::Released;
             Self::try_mint_purchase_receipt(env, &mut record);
@@ -8492,54 +8504,8 @@ impl EscrowContract {
             },
         );
 
-        if fully_released {
-            let yield_config: Option<YieldConfig> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::EscrowYieldConfig(escrow_id));
-            if let Some(cfg) = &yield_config {
-                let (yield_amount, held_seconds) = Self::compute_yield(&record, Some(cfg), env)?;
-
-                // An explicit `YieldSplitConfig` (issue #360) overrides the
-                // default 50/50 buyer/merchant split (issue #591).
-                let split_config: Option<YieldSplitConfig> = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::EscrowYieldSplitConfig(escrow_id));
-                let merchant_share_bps = split_config
-                    .map(|split| split.seller_yield_share_bps)
-                    .unwrap_or(DEFAULT_MERCHANT_YIELD_SHARE_BPS);
-
-                // Exact integer split: shares always sum to the gross yield.
-                let distribution = yield_splitter::compute_distribution(
-                    escrow_id,
-                    yield_amount,
-                    merchant_share_bps,
-                )?;
-
-                // Transfer both shares alongside the escrow disbursement and
-                // record the `YieldDistribution` on the ledger.
-                yield_splitter::disburse(
-                    env,
-                    &token_client,
-                    &record.buyer,
-                    &record.seller,
-                    &distribution,
-                );
-
-                env.events().publish(
-                    (symbol_short!("escrow"), symbol_short!("yield"), escrow_id),
-                    EscrowYieldSplitAccruedEvent {
-                        escrow_id,
-                        seller: record.seller.clone(),
-                        buyer: record.buyer.clone(),
-                        total_yield: distribution.gross_yield,
-                        seller_yield: distribution.merchant_yield_share,
-                        buyer_yield: distribution.buyer_yield_share,
-                        held_seconds,
-                    },
-                );
-            }
+        if let Some(yield_amount) = accrued_yield {
+            Self::disburse_configured_yield(env, &record, yield_amount)?;
         }
 
         Ok(PartialReleaseResult {
@@ -9583,13 +9549,13 @@ impl EscrowContract {
 
         // --- Effects: apply and persist all state mutations before any
         // external call (Checks-Effects-Interactions) ---
-        record.refunded_amount = record
+        let new_refunded = record
             .refunded_amount
             .checked_add(refund_amount)
             .ok_or(EscrowError::MathOverflow)?;
         let total_disbursed = record
             .released_amount
-            .checked_add(record.refunded_amount)
+            .checked_add(new_refunded)
             .ok_or(EscrowError::MathOverflow)?;
         let new_remaining = record
             .amount
@@ -9598,6 +9564,19 @@ impl EscrowContract {
         // Terminal state is reached exactly when the remaining balance hits
         // zero, i.e. `released + refunded == amount`.
         let fully_refunded = new_remaining == 0;
+        let accrued_yield = if fully_refunded {
+            let yield_config: Option<YieldConfig> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::EscrowYieldConfig(escrow_id));
+            match yield_config.as_ref() {
+                Some(cfg) => Some(Self::compute_yield(&record, Some(cfg), env)?.0),
+                None => None,
+            }
+        } else {
+            None
+        };
+        record.refunded_amount = new_refunded;
         if fully_refunded {
             record.status = EscrowStatus::Refunded;
             env.storage()
@@ -9633,74 +9612,8 @@ impl EscrowContract {
             &refund_amount,
         );
 
-        // On full refund, distribute accrued yield to buyer if yield config exists (issue #360)
-        if fully_refunded {
-            let yield_config: Option<YieldConfig> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::EscrowYieldConfig(escrow_id));
-            if let Some(cfg) = &yield_config {
-                let (yield_amount, held_seconds) = Self::compute_yield(&record, Some(cfg), env)?;
-                
-                // Check if yield split configuration exists (issue #360)
-                let split_config: Option<YieldSplitConfig> = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::EscrowYieldSplitConfig(escrow_id));
-                
-                match split_config {
-                    Some(split) => {
-                        // Calculate buyer's share of yield (inverse of seller's share)
-                        let seller_yield = (yield_amount * split.seller_yield_share_bps as i128) / 10_000i128;
-                        let buyer_yield = yield_amount - seller_yield;
-                        
-                        // Transfer buyer's yield share
-                        if buyer_yield > 0 {
-                            token_client.transfer(
-                                &env.current_contract_address(),
-                                &record.buyer,
-                                &buyer_yield,
-                            );
-                        }
-                        
-                        // Emit the split yield event for refund completion (issue #360)
-                        env.events().publish(
-                            (symbol_short!("escrow"), symbol_short!("yield"), escrow_id),
-                            EscrowYieldSplitAccruedEvent {
-                                escrow_id,
-                                seller: record.seller.clone(),
-                                buyer: record.buyer.clone(),
-                                total_yield: yield_amount,
-                                seller_yield,
-                                buyer_yield,
-                                held_seconds,
-                            },
-                        );
-                    }
-                    None => {
-                        // Backward compatibility: on refund without split config,
-                        // buyer gets 100% of yield (fair allocation for refund scenario)
-                        if yield_amount > 0 {
-                            token_client.transfer(
-                                &env.current_contract_address(),
-                                &record.buyer,
-                                &yield_amount,
-                            );
-                        }
-                        
-                        // Emit the legacy yield event
-                        env.events().publish(
-                            (symbol_short!("escrow"), symbol_short!("yield"), escrow_id),
-                            EscrowYieldAccruedEvent {
-                                escrow_id,
-                                seller: record.seller.clone(),
-                                yield_amount,
-                                held_seconds,
-                            },
-                        );
-                    }
-                }
-            }
+        if let Some(yield_amount) = accrued_yield {
+            Self::disburse_configured_yield(env, &record, yield_amount)?;
         }
 
         Ok(PartialRefundResult {
@@ -13636,6 +13549,49 @@ impl EscrowContract {
         }
     }
 
+    /// Splits and disburses accrued yield for a settled escrow using the
+    /// configured split (or the default 50/50 split) through `yield_splitter`.
+    fn disburse_configured_yield(
+        env: &Env,
+        record: &EscrowRecord,
+        accrued_yield: i128,
+    ) -> Result<YieldDistribution, EscrowError> {
+        let split_config: Option<YieldSplitConfig> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EscrowYieldSplitConfig(record.escrow_id));
+        let merchant_share_bps = split_config
+            .map(|split| split.seller_yield_share_bps)
+            .unwrap_or(DEFAULT_MERCHANT_YIELD_SHARE_BPS);
+        let distribution = yield_splitter::compute_distribution(
+            record.escrow_id,
+            accrued_yield,
+            merchant_share_bps,
+        )?;
+        let token_client = soroban_sdk::token::Client::new(env, &record.token);
+        yield_splitter::disburse(
+            env,
+            &token_client,
+            &record.buyer,
+            &record.seller,
+            &distribution,
+        );
+        let held_seconds = env.ledger().timestamp().saturating_sub(record.created_at);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("yield"), record.escrow_id),
+            EscrowYieldSplitAccruedEvent {
+                escrow_id: record.escrow_id,
+                seller: record.seller.clone(),
+                buyer: record.buyer.clone(),
+                total_yield: distribution.gross_yield,
+                seller_yield: distribution.merchant_yield_share,
+                buyer_yield: distribution.buyer_yield_share,
+                held_seconds,
+            },
+        );
+        Ok(distribution)
+    }
+
     fn release_block_reason(env: Env, record: &EscrowRecord) -> Option<Symbol> {
         match record.status {
             EscrowStatus::Funded => {
@@ -13735,18 +13691,30 @@ impl EscrowContract {
         }
 
         update_merchant_volume_and_tier(&env, &record.seller, total_released);
-        record.released_amount = record
+        let new_released = record
             .released_amount
             .checked_add(total_released)
             .ok_or(EscrowError::MathOverflow)?;
-        let total_disbursed = record
-            .released_amount
+        let total_disbursed = new_released
             .checked_add(record.refunded_amount)
             .ok_or(EscrowError::MathOverflow)?;
         let new_remaining = record
             .amount
             .checked_sub(total_disbursed)
             .ok_or(EscrowError::MathOverflow)?;
+        let accrued_yield = if new_remaining == 0 {
+            let yield_config: Option<YieldConfig> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::EscrowYieldConfig(escrow_id));
+            match yield_config.as_ref() {
+                Some(cfg) => Some(Self::compute_yield(&record, Some(cfg), &env)?.0),
+                None => None,
+            }
+        } else {
+            None
+        };
+        record.released_amount = new_released;
         if new_remaining == 0 {
             record.status = EscrowStatus::Released;
             Self::try_mint_purchase_receipt(&env, &mut record);
@@ -13765,23 +13733,8 @@ impl EscrowContract {
         // #45: A split release that exhausts the escrow balance is a terminal
         // payout path, so it reports the yield accrued over the holding period
         // just like the other terminal payout paths.
-        if new_remaining == 0 {
-            let yield_config: Option<YieldConfig> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::EscrowYieldConfig(escrow_id));
-            if let Some(cfg) = &yield_config {
-                let (yield_amount, held_seconds) = Self::compute_yield(&record, Some(cfg), &env)?;
-                env.events().publish(
-                    (symbol_short!("escrow"), symbol_short!("yield"), escrow_id),
-                    EscrowYieldAccruedEvent {
-                        escrow_id,
-                        seller: record.seller.clone(),
-                        yield_amount,
-                        held_seconds,
-                    },
-                );
-            }
+        if let Some(yield_amount) = accrued_yield {
+            Self::disburse_configured_yield(&env, &record, yield_amount)?;
         }
 
         env.events().publish(
