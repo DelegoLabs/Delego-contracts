@@ -181,6 +181,23 @@ pub const PRUNE_EXPIRATION_THRESHOLD_LEDGERS: u32 = 100_000;
 /// `depth_level` must be strictly less than this value to be created.
 pub const MAX_HIERARCHY_DEPTH: u32 = 3;
 
+/// Validates that a bitmask sub-delegation is strictly narrower than its parent.
+///
+/// Each set bit represents a permission. The child must not introduce a bit the
+/// parent lacks, and it must relinquish at least one parent bit. The active
+/// contract models function scopes with [`ScopedPermissionConfig`], whose
+/// lineage is enforced separately at spend time; this helper preserves the
+/// issue #571 bitmask contract for integrations that encode scopes as `u32`.
+pub fn validate_sub_delegation(
+    parent_scope: u32,
+    sub_scope: u32,
+) -> Result<(), PermissionError> {
+    if (parent_scope & sub_scope) != sub_scope || parent_scope == sub_scope {
+        return Err(PermissionError::ExceedsParentLimit);
+    }
+    Ok(())
+}
+
 /// Window, in ledgers, granted to a multi-owner grant's co-signers to approve a
 /// queued spend: 17,280 ledgers is ~24 hours at a 5 s average close time
 /// (issue #377).
@@ -297,8 +314,8 @@ pub enum PermissionError {
     NotInitialized = 2500,
     /// Allowance sweep targeted a delegation that is still live
     DelegationNotExpired = 2427,
-    /// A child permission grant would exceed `MAX_HIERARCHY_DEPTH`
-    MaxHierarchyDepthExceeded = 2428,
+    /// A child permission would exceed the supported two-hop delegation depth.
+    MaxDelegationDepthExceeded = 2428,
     /// Merchant's verification is below the currently required policy
     /// threshold and the grace period has elapsed.
     VerificationBelowPolicy = 2429,
@@ -399,7 +416,7 @@ mod error_code_tests {
         PermissionError::UnauthorizedFunction as u32,
         PermissionError::NotInitialized as u32,
         PermissionError::DelegationNotExpired as u32,
-        PermissionError::MaxHierarchyDepthExceeded as u32,
+        PermissionError::MaxDelegationDepthExceeded as u32,
         PermissionError::VerificationBelowPolicy as u32,
         PermissionError::VerificationGracePeriod as u32,
         PermissionError::ProposalNotFound as u32,
@@ -458,7 +475,7 @@ mod error_code_tests {
             | UnauthorizedFunction
             | NotInitialized
             | DelegationNotExpired
-            | MaxHierarchyDepthExceeded
+            | MaxDelegationDepthExceeded
             | VerificationBelowPolicy
             | VerificationGracePeriod
             | ProposalNotFound
@@ -2452,9 +2469,9 @@ impl PermissionsContract {
         let parent_depth = Self::hierarchy_depth(&env, &parent_owner, &parent_delegate);
         let child_depth = parent_depth
             .checked_add(1)
-            .ok_or(PermissionError::MaxHierarchyDepthExceeded)?;
+            .ok_or(PermissionError::MaxDelegationDepthExceeded)?;
         if child_depth >= MAX_HIERARCHY_DEPTH {
-            return Err(PermissionError::MaxHierarchyDepthExceeded);
+            return Err(PermissionError::MaxDelegationDepthExceeded);
         }
 
         let requested_expiry = Self::grant_expiry_ledger(&env, ttl_ledgers)?;
