@@ -6,7 +6,7 @@
 //! the two; once the buffer is older than [`SNAPSHOT_INTERVAL_LEDGERS`]
 //! (~1 week) it is folded into a fresh snapshot on the next write.
 
-use soroban_sdk::{contracttype, Address, Env, Vec};
+use soroban_sdk::{contracttype, symbol_short, Address, Env, Vec};
 
 /// ~1 week at 5s/ledger.
 pub const SNAPSHOT_INTERVAL_LEDGERS: u32 = 120_960;
@@ -67,15 +67,25 @@ pub fn latest_snapshot(env: &Env, merchant: &Address) -> Option<ReputationSnapsh
     snap
 }
 
+/// Ratings recorded since the latest checkpoint, bumping the TTL on read.
 fn pending(env: &Env, merchant: &Address) -> Vec<u32> {
-    env.storage()
-        .persistent()
-        .get(&SnapshotKey::Pending(merchant.clone()))
-        .unwrap_or_else(|| Vec::new(env))
+    let key = SnapshotKey::Pending(merchant.clone());
+    let buf: Option<Vec<u32>> = env.storage().persistent().get(&key);
+    match buf {
+        Some(buf) => {
+            env.storage()
+                .persistent()
+                .extend_ttl(&key, SNAPSHOT_TTL_THRESHOLD, SNAPSHOT_TTL_BUMP);
+            buf
+        }
+        None => Vec::new(env),
+    }
 }
 
 /// Records a new review rating and checkpoints when the weekly interval
-/// has elapsed since the last snapshot.
+/// has elapsed since the last snapshot. Publishes a
+/// `("reput", "snapshot", merchant)` event carrying the new
+/// [`ReputationSnapshot`] whenever a checkpoint is persisted.
 pub fn record_review(env: &Env, merchant: &Address, rating: u32) {
     let now = env.ledger().sequence();
     let snap = latest_snapshot(env, merchant);
@@ -93,6 +103,14 @@ pub fn record_review(env: &Env, merchant: &Address, rating: u32) {
             .persistent()
             .extend_ttl(&key, SNAPSHOT_TTL_THRESHOLD, SNAPSHOT_TTL_BUMP);
         env.storage().persistent().remove(&pending_key);
+        env.events().publish(
+            (
+                symbol_short!("reput"),
+                symbol_short!("snapshot"),
+                merchant.clone(),
+            ),
+            new_snap,
+        );
     } else {
         env.storage().persistent().set(&pending_key, &buf);
         env.storage().persistent().extend_ttl(
@@ -128,8 +146,9 @@ pub fn current_average(env: &Env, merchant: &Address) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger};
-    use soroban_sdk::{contract, Env};
+    use soroban_sdk::testutils::storage::Persistent as _;
+    use soroban_sdk::testutils::{Address as _, Events, Ledger};
+    use soroban_sdk::{contract, Env, IntoVal, Symbol, TryIntoVal, Val};
 
     #[contract]
     struct SnapshotHarness;
@@ -175,5 +194,71 @@ mod tests {
             assert_eq!(current_totals(&env, &merchant), (0, 0));
             assert_eq!(current_average(&env, &merchant), 0);
         });
+    }
+
+    #[test]
+    fn pending_read_extends_ttl() {
+        let env = Env::default();
+        let id = env.register(SnapshotHarness, ());
+        let merchant = Address::generate(&env);
+        env.as_contract(&id, || {
+            record_review(&env, &merchant, 80); // checkpoint
+            record_review(&env, &merchant, 60); // buffered
+            let key = SnapshotKey::Pending(merchant.clone());
+            // Let the entry age below the bump threshold.
+            env.ledger().with_mut(|l| {
+                l.sequence_number += SNAPSHOT_TTL_BUMP - SNAPSHOT_TTL_THRESHOLD + 1;
+                l.max_entry_ttl = SNAPSHOT_TTL_BUMP * 4;
+            });
+            let before = env.storage().persistent().get_ttl(&key);
+            assert!(before < SNAPSHOT_TTL_THRESHOLD);
+            assert_eq!(pending(&env, &merchant).len(), 1);
+            assert_eq!(env.storage().persistent().get_ttl(&key), SNAPSHOT_TTL_BUMP);
+        });
+    }
+
+    #[test]
+    fn checkpoint_emits_snapshot_event_only_when_persisted() {
+        let env = Env::default();
+        let id = env.register(SnapshotHarness, ());
+        let merchant = Address::generate(&env);
+
+        let snapshot_events = |env: &Env| {
+            env.events()
+                .all()
+                .iter()
+                .filter(|(_, topics, _)| {
+                    topics.len() == 3
+                        && Symbol::try_from_val(env, &topics.get_unchecked(1))
+                            == Ok(Symbol::new(env, "snapshot"))
+                })
+                .count()
+        };
+
+        env.as_contract(&id, || record_review(&env, &merchant, 80));
+        assert_eq!(snapshot_events(&env), 1);
+        let (_, topics, data) = env.events().all().last().unwrap();
+        let t0: Symbol = topics.get_unchecked(0).try_into_val(&env).unwrap();
+        let t2: Address = topics.get_unchecked(2).try_into_val(&env).unwrap();
+        assert_eq!(t0, Symbol::new(&env, "reput"));
+        assert_eq!(t2, merchant);
+        let snap: ReputationSnapshot = data.try_into_val(&env).unwrap();
+        assert_eq!(snap.review_count, 1);
+        assert_eq!(snap.cumulative_score, 80);
+
+        // Inside the interval the review is only buffered: no new event.
+        env.ledger().with_mut(|l| l.sequence_number += 10);
+        env.as_contract(&id, || record_review(&env, &merchant, 60));
+        assert_eq!(snapshot_events(&env), 0);
+
+        env.ledger()
+            .with_mut(|l| l.sequence_number += SNAPSHOT_INTERVAL_LEDGERS);
+        env.as_contract(&id, || record_review(&env, &merchant, 100));
+        assert_eq!(snapshot_events(&env), 1);
+        let (_, _, data) = env.events().all().last().unwrap();
+        let snap: ReputationSnapshot = data.try_into_val(&env).unwrap();
+        assert_eq!(snap.review_count, 3);
+        assert_eq!(snap.cumulative_score, 240);
+        let _: Val = id.into_val(&env);
     }
 }
