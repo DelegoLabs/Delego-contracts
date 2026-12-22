@@ -51,6 +51,7 @@ pub use flags::{
 mod flags_test;
 mod oracle_proof;
 pub use oracle_proof::{CarrierProof, CarrierProofVerifiedEvent};
+pub mod precedent;
 pub mod scoring;
 pub use scoring::{
     aggregate_decayed_score, calculate_decayed_merchant_score, compute_decayed_weight,
