@@ -1738,8 +1738,8 @@ impl ReputationContract {
         // Record the verified purchase review commitment. The proof binds the
         // settlement but carries no review text, so the content hash is empty.
         let review_id = proof.escrow_id;
-        let _ = Self::store_review_commitment(
-            &env,
+        let _ = Self::record_review_internal(
+            env.clone(),
             rater.clone(),
             entity.clone(),
             review_id,
@@ -4363,6 +4363,26 @@ impl ReputationContract {
     ) -> Result<(), ReputationError> {
         Self::require_admin(&env)?.require_auth();
         reviewer.require_auth();
+        Self::record_review_internal(
+            env,
+            reviewer,
+            merchant,
+            review_id,
+            rating,
+            content_hash,
+            verified_purchase,
+        )
+    }
+
+    fn record_review_internal(
+        env: Env,
+        reviewer: Address,
+        merchant: Address,
+        review_id: u64,
+        rating: u32,
+        content_hash: BytesN<32>,
+        verified_purchase: bool,
+    ) -> Result<(), ReputationError> {
         // Use the standardized rating validation (20..=100) instead of 1..=5
         validate_rating(rating)?;
         Self::store_review_commitment(
@@ -4375,8 +4395,8 @@ impl ReputationContract {
             verified_purchase,
         )?;
 
-        // Feed the snapshot checkpoint (issue #776). `submit_verified_review`
-        // routes through this function, so counting here covers both entry
+        // Feed the snapshot checkpoint (issue #776). Verified submissions
+        // share this helper, so counting here covers both entry
         // points exactly once; a duplicate commitment errors out above.
         snapshot::record_review(&env, &merchant, rating);
         Ok(())
