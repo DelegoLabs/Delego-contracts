@@ -1,8 +1,8 @@
 //! Regression tests for LST funding of a `Created` escrow (issue #764).
 
 use delego_escrow::{
-    lst_support::LST_RATE_SCALE, DataKey, EscrowConfig, EscrowContract, EscrowContractClient,
-    EscrowError, EscrowStatus, ESCROW_FLAG_FUNDED,
+    lst_support::LST_RATE_SCALE, EscrowConfig, EscrowContract, EscrowContractClient,
+    EscrowError, EscrowStatus, SplitSettlementRequest, ESCROW_FLAG_FUNDED,
 };
 use soroban_sdk::{
     contract, contractimpl, contracttype,
@@ -97,12 +97,7 @@ fn setup<'a>() -> Fixture<'a> {
         .address();
     let lst = env.register(MockLst, ());
 
-    // Seed the token allowlist directly so the test can stay at one ledger.
-    env.as_contract(&contract, || {
-        env.storage()
-            .instance()
-            .set(&DataKey::AllowedToken(token.clone()), &0u32);
-    });
+    assert!(client.add_token(&admin, &token));
     client.set_lst_whitelisted(&admin, &lst, &true);
     MockLstClient::new(&env, &lst).mint(&buyer, &1_000);
 
@@ -186,6 +181,118 @@ fn funding_created_escrow_with_lst_marks_it_funded_and_settles() {
     assert_eq!(lst_client.balance(&f.contract), 0);
     assert_eq!(
         soroban_sdk::token::Client::new(&f.env, &f.token).balance(&f.seller),
+        1_000
+    );
+}
+
+#[test]
+fn partial_refund_settles_lst_collateral_end_to_end() {
+    let f = setup();
+    let id = f.client.create(
+        &f.buyer,
+        &f.seller,
+        &f.token,
+        &1_000,
+        &BytesN::from_array(&f.env, &[2; 32]),
+        &10_000,
+        &None::<BytesN<32>>,
+        &None::<soroban_sdk::Symbol>,
+    );
+    f.client.fund_with_lst(&id, &f.buyer, &f.lst, &1_000);
+    f.client.dispute(&id, &f.buyer);
+
+    let request = SplitSettlementRequest {
+        escrow_id: id,
+        buyer_refund_amount: 500,
+        merchant_payout_amount: 500,
+        buyer_signature: BytesN::from_array(&f.env, &[0u8; 64]),
+        merchant_signature: BytesN::from_array(&f.env, &[0u8; 64]),
+    };
+    assert!(f.client.settle_partial_refund(&request));
+    assert_eq!(
+        f.client.get_escrow(&id).status,
+        EscrowStatus::SettledWithPartialRefund
+    );
+
+    MockLstClient::new(&f.env, &f.lst).set_rate(&(2 * LST_RATE_SCALE));
+    let settlement = f.client.settle_lst_collateral(&id);
+    assert_eq!(settlement.merchant_shares, 250);
+    assert_eq!(settlement.buyer_shares, 750);
+
+    let lst = MockLstClient::new(&f.env, &f.lst);
+    assert_eq!(lst.balance(&f.seller), 250);
+    assert_eq!(lst.balance(&f.buyer), 750);
+    assert_eq!(lst.balance(&f.contract), 0);
+    assert_eq!(
+        lst.balance(&f.seller) + lst.balance(&f.buyer) + lst.balance(&f.contract),
+        1_000
+    );
+}
+
+#[test]
+fn refund_settles_appreciated_lst_collateral_to_buyer() {
+    let f = setup();
+    let id = f.client.create(
+        &f.buyer,
+        &f.seller,
+        &f.token,
+        &1_000,
+        &BytesN::from_array(&f.env, &[3; 32]),
+        &10_000,
+        &None::<BytesN<32>>,
+        &None::<soroban_sdk::Symbol>,
+    );
+    f.client.fund_with_lst(&id, &f.buyer, &f.lst, &1_000);
+    assert!(f.client.refund(&id, &f.seller));
+    assert_eq!(f.client.get_escrow(&id).status, EscrowStatus::Refunded);
+
+    MockLstClient::new(&f.env, &f.lst).set_rate(&(2 * LST_RATE_SCALE));
+    let settlement = f.client.settle_lst_collateral(&id);
+    assert_eq!(settlement.merchant_shares, 0);
+    assert_eq!(settlement.buyer_shares, 1_000);
+
+    let lst = MockLstClient::new(&f.env, &f.lst);
+    assert_eq!(lst.balance(&f.seller), 0);
+    assert_eq!(lst.balance(&f.buyer), 1_000);
+    assert_eq!(lst.balance(&f.contract), 0);
+    assert_eq!(
+        lst.balance(&f.seller) + lst.balance(&f.buyer) + lst.balance(&f.contract),
+        1_000
+    );
+}
+
+#[test]
+fn cancelled_escrow_settles_slashed_lst_collateral_to_buyer() {
+    let f = setup();
+    let id = f.client.create(
+        &f.buyer,
+        &f.seller,
+        &f.token,
+        &1_000,
+        &BytesN::from_array(&f.env, &[4; 32]),
+        &10_000,
+        &None::<BytesN<32>>,
+        &None::<soroban_sdk::Symbol>,
+    );
+    f.client.fund_with_lst(&id, &f.buyer, &f.lst, &1_000);
+    assert!(f.client.cancel_mutual(
+        &id,
+        &f.buyer,
+        &f.seller,
+        &soroban_sdk::symbol_short!("testing")
+    ));
+
+    MockLstClient::new(&f.env, &f.lst).set_rate(&(LST_RATE_SCALE / 2));
+    let settlement = f.client.settle_lst_collateral(&id);
+    assert_eq!(settlement.merchant_shares, 0);
+    assert_eq!(settlement.buyer_shares, 1_000);
+
+    let lst = MockLstClient::new(&f.env, &f.lst);
+    assert_eq!(lst.balance(&f.seller), 0);
+    assert_eq!(lst.balance(&f.buyer), 1_000);
+    assert_eq!(lst.balance(&f.contract), 0);
+    assert_eq!(
+        lst.balance(&f.seller) + lst.balance(&f.buyer) + lst.balance(&f.contract),
         1_000
     );
 }

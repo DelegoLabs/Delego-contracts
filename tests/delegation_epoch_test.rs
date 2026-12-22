@@ -1,5 +1,8 @@
 use delego_delegation_registry::{DelegationRegistry, DelegationRegistryClient, DelegationStatus};
-use delego_permissions::{PermissionError, PermissionsContract, PermissionsContractClient};
+use delego_permissions::{
+    PermissionError, PermissionsContract, PermissionsContractClient, RelayedSpendMessage,
+};
+use ed25519_dalek::{Signer, SigningKey};
 use soroban_sdk::{
     testutils::{Address as _, Ledger},
     Address, BytesN, Env, Symbol, Vec,
@@ -49,6 +52,23 @@ fn grant(s: &Setup) {
         &Vec::new(&s.env),
         &1_000u32,
     );
+}
+
+fn sign_relayed_spend(
+    s: &Setup,
+    permissions_id: &Address,
+    signing_key: &SigningKey,
+    message: &RelayedSpendMessage,
+) -> BytesN<64> {
+    let payload = s.env.as_contract(permissions_id, || {
+        delego_permissions::relayed_spend_signing_payload(&s.env, message)
+    });
+    BytesN::from_array(
+        &s.env,
+        &signing_key
+            .sign(&payload.iter().collect::<std::vec::Vec<_>>())
+            .to_bytes(),
+    )
 }
 
 #[test]
@@ -110,10 +130,29 @@ fn test_epoch_advances_again_after_resume() {
     s.permissions.resume(&s.owner, &s.delegate);
 
     let expiration_ledger = s.env.ledger().sequence() + 100;
-    let signature = BytesN::<64>::from_array(&s.env, &[0u8; 64]);
+    let signing_key = SigningKey::from_bytes(&[42u8; 32]);
+    s.permissions.set_relayer_key(
+        &s.delegate,
+        &BytesN::from_array(&s.env, &signing_key.verifying_key().to_bytes()),
+    );
     let relayer = Address::generate(&s.env);
+    let message = RelayedSpendMessage {
+        owner: s.owner.clone(),
+        delegate: s.delegate.clone(),
+        merchant: s.merchant.clone(),
+        amount: 100,
+        nonce: 0,
+        expiration_ledger,
+        epoch: 2,
+    };
+    let signature = sign_relayed_spend(
+        &s,
+        &s.permissions.address,
+        &signing_key,
+        &message,
+    );
 
-    let result = s.permissions.try_execute_spend_via_relayer(
+    s.permissions.execute_spend_via_relayer(
         &relayer,
         &s.owner,
         &s.delegate,
@@ -121,11 +160,54 @@ fn test_epoch_advances_again_after_resume() {
         &s.merchant,
         &0u64,
         &expiration_ledger,
-        &1u32,
+        &2u32,
         &signature,
     );
 
-    assert_eq!(result, Err(Ok(PermissionError::StaleEpoch)));
+    assert_eq!(s.permissions.get_relayer_nonce(&s.owner, &s.delegate), 1);
+}
+
+#[test]
+fn test_revoked_permission_invalidates_signed_relay() {
+    let s = setup();
+    grant(&s);
+
+    let signing_key = SigningKey::from_bytes(&[43u8; 32]);
+    s.permissions.set_relayer_key(
+        &s.delegate,
+        &BytesN::from_array(&s.env, &signing_key.verifying_key().to_bytes()),
+    );
+    s.permissions.revoke(&s.owner, &s.delegate);
+
+    let expiration_ledger = s.env.ledger().sequence() + 100;
+    let message = RelayedSpendMessage {
+        owner: s.owner.clone(),
+        delegate: s.delegate.clone(),
+        merchant: s.merchant.clone(),
+        amount: 100,
+        nonce: 0,
+        expiration_ledger,
+        epoch: 0,
+    };
+    let signature = sign_relayed_spend(
+        &s,
+        &s.permissions.address,
+        &signing_key,
+        &message,
+    );
+    let relayer = Address::generate(&s.env);
+    let result = s.permissions.try_execute_spend_via_relayer(
+        &relayer,
+        &s.owner,
+        &s.delegate,
+        &100,
+        &s.merchant,
+        &0,
+        &expiration_ledger,
+        &0,
+        &signature,
+    );
+    assert_eq!(result, Err(Ok(PermissionError::Unauthorized)));
 }
 
 #[test]
