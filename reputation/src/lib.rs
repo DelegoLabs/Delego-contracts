@@ -2319,9 +2319,13 @@ impl ReputationContract {
         if active_count >= config.freeze_threshold_flags
             && !Self::is_frozen(env.clone(), entity.clone())
         {
-            env.storage()
-                .persistent()
-                .set(&DataKey::FrozenStatus(entity.clone()), &true);
+            let frozen_key = DataKey::FrozenStatus(entity.clone());
+            env.storage().persistent().set(&frozen_key, &true);
+            env.storage().persistent().extend_ttl(
+                &frozen_key,
+                PERSISTENT_BUMP_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
             env.events().publish(
                 (
                     symbol_short!("reput"),
@@ -2375,6 +2379,11 @@ impl ReputationContract {
         flag.resolved = true;
         flags.set(idx as u32, flag);
         env.storage().persistent().set(&key, &flags);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
 
         Ok(())
     }
@@ -2519,9 +2528,13 @@ impl ReputationContract {
         admin.require_auth();
         Self::require_caller_is_admin(&env, &admin)?;
 
-        env.storage()
-            .persistent()
-            .set(&DataKey::FrozenStatus(entity.clone()), &true);
+        let frozen_key = DataKey::FrozenStatus(entity.clone());
+        env.storage().persistent().set(&frozen_key, &true);
+        env.storage().persistent().extend_ttl(
+            &frozen_key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
         env.events().publish(
             (
                 symbol_short!("reput"),
@@ -2546,7 +2559,7 @@ impl ReputationContract {
 
         env.storage()
             .persistent()
-            .set(&DataKey::FrozenStatus(entity.clone()), &false);
+            .remove(&DataKey::FrozenStatus(entity.clone()));
         env.events().publish(
             (
                 symbol_short!("reput"),
@@ -2605,6 +2618,11 @@ impl ReputationContract {
         }
 
         env.storage().persistent().set(&hist_key, &new_history);
+        env.storage().persistent().extend_ttl(
+            &hist_key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
 
         if pruned_count > 0 {
             env.events().publish(
