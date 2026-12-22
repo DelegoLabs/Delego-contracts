@@ -165,6 +165,7 @@ pub struct TreasurySplitConfig {
 pub struct LiquidationReserve {
     pub merchant: Address,
     pub order_id: u64,
+    pub token: Address,
     pub reserve_amount: i128,
     pub unlock_ledger: u32,
 }
@@ -3186,8 +3187,17 @@ impl MarketplaceContract {
         merchant: Address,
         order_id: u64,
         settlement_amount: i128,
+        token: Address,
     ) -> Result<i128, MarketplaceError> {
+        merchant.require_auth();
         if settlement_amount <= 0 {
+            return Err(MarketplaceError::InvalidParam);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::LiquidationReserve(order_id))
+        {
             return Err(MarketplaceError::InvalidParam);
         }
         if settlement_amount < HIGH_VALUE_THRESHOLD {
@@ -3204,6 +3214,7 @@ impl MarketplaceContract {
         let reserve = LiquidationReserve {
             merchant: merchant.clone(),
             order_id,
+            token: token.clone(),
             reserve_amount,
             unlock_ledger,
         };
@@ -3214,6 +3225,13 @@ impl MarketplaceContract {
             &DataKey::LiquidationReserve(order_id),
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
+        );
+
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+        token_client.transfer(
+            &merchant,
+            &env.current_contract_address(),
+            &reserve_amount,
         );
 
         env.events().publish(
@@ -3247,6 +3265,9 @@ impl MarketplaceContract {
             .ok_or(MarketplaceError::ReserveNotFound)?;
         if reserve.merchant != merchant {
             return Err(MarketplaceError::Unauthorized);
+        }
+        if token != reserve.token {
+            return Err(MarketplaceError::InvalidParam);
         }
         if env.ledger().sequence() < reserve.unlock_ledger {
             return Err(MarketplaceError::ReserveLocked);
@@ -3288,6 +3309,9 @@ impl MarketplaceContract {
             .persistent()
             .get(&DataKey::LiquidationReserve(order_id))
             .ok_or(MarketplaceError::ReserveNotFound)?;
+        if token != reserve.token {
+            return Err(MarketplaceError::InvalidParam);
+        }
 
         env.storage()
             .persistent()
@@ -7793,5 +7817,78 @@ mod reputation_cross_contract_tests {
         client.withdraw_reserve_pool(&owner, &merchant_id, &10_000);
         let pool = client.get_merchant_reserve_pool(&merchant_id).unwrap();
         assert_eq!(pool.reserve_balance_stroops, 10_000);
+    }
+}
+
+#[cfg(test)]
+mod liquidation_reserve_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::{token, Address, Env};
+
+    fn setup(env: &Env) -> (MarketplaceContractClient<'_>, Address, Address) {
+        env.mock_all_auths();
+        let admin = Address::generate(env);
+        let contract_id = env.register(MarketplaceContract, (admin.clone(),));
+        let client = MarketplaceContractClient::new(env, &contract_id);
+        let token_admin = Address::generate(env);
+        let token = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        (client, contract_id, token)
+    }
+
+    #[test]
+    fn lock_reserve_rejects_duplicate_order_id() {
+        let env = Env::default();
+        let (client, _contract_id, token) = setup(&env);
+        let merchant = Address::generate(&env);
+        let asset = token::StellarAssetClient::new(&env, &token);
+        asset.mint(&merchant, &HIGH_VALUE_THRESHOLD);
+        let order_id = 1u64;
+
+        assert!(client.lock_reserve(&merchant, &order_id, &HIGH_VALUE_THRESHOLD, &token) > 0);
+        assert_eq!(
+            client.try_lock_reserve(&merchant, &order_id, &HIGH_VALUE_THRESHOLD, &token),
+            Err(Ok(MarketplaceError::InvalidParam))
+        );
+    }
+
+    #[test]
+    fn lock_reserve_requires_merchant_auth() {
+        let env = Env::default();
+        let (client, _contract_id, token) = setup(&env);
+        let merchant = Address::generate(&env);
+        env.set_auths(&[]);
+
+        let result = client.try_lock_reserve(&merchant, &2u64, &HIGH_VALUE_THRESHOLD, &token);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn withdraw_reserve_rejects_token_mismatch() {
+        let env = Env::default();
+        let (client, _contract_id, token) = setup(&env);
+        let merchant = Address::generate(&env);
+        let asset = token::StellarAssetClient::new(&env, &token);
+        asset.mint(&merchant, &HIGH_VALUE_THRESHOLD);
+        let order_id = 3u64;
+        client.lock_reserve(&merchant, &order_id, &HIGH_VALUE_THRESHOLD, &token);
+
+        let other_admin = Address::generate(&env);
+        let other_token = env
+            .register_stellar_asset_contract_v2(other_admin)
+            .address();
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + RESERVE_LOCK_LEDGERS);
+
+        assert_eq!(
+            client.try_withdraw_reserve(&merchant, &order_id, &other_token),
+            Err(Ok(MarketplaceError::InvalidParam))
+        );
+        assert_eq!(
+            client.withdraw_reserve(&merchant, &order_id, &token),
+            HIGH_VALUE_THRESHOLD * RESERVE_BPS as i128 / 10_000
+        );
     }
 }

@@ -2795,6 +2795,23 @@ fn test_execute_spend_via_channel_parallel_channels() {
         assert_eq!(client.get_channel_nonce(&t.buyer, &t.agent, &channel_id), 1);
     }
 
+    // All 10 used channels are tracked in ActiveChannels (issue #934)
+    t.env.as_contract(&t.permissions_contract_id, || {
+        let active: Vec<u32> = t
+            .env
+            .storage()
+            .persistent()
+            .get(&crate::DataKey::ActiveChannels(
+                t.buyer.clone(),
+                t.agent.clone(),
+            ))
+            .expect("ActiveChannels should be populated");
+        assert_eq!(active.len(), 10);
+        for channel_id in 0u32..10 {
+            assert!(active.contains(channel_id));
+        }
+    });
+
     // Relayed (single-lane) nonce is untouched
     assert_eq!(client.get_relayer_nonce(&t.buyer, &t.agent), 0);
 }

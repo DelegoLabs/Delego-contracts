@@ -4368,12 +4368,18 @@ impl ReputationContract {
         Self::store_review_commitment(
             &env,
             reviewer,
-            merchant,
+            merchant.clone(),
             review_id,
             rating,
             content_hash,
             verified_purchase,
-        )
+        )?;
+
+        // Feed the snapshot checkpoint (issue #776). `submit_verified_review`
+        // routes through this function, so counting here covers both entry
+        // points exactly once; a duplicate commitment errors out above.
+        snapshot::record_review(&env, &merchant, rating);
+        Ok(())
     }
 
     /// Shared writer for the review commitment and its per-merchant index.
