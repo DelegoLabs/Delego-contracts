@@ -739,6 +739,9 @@ pub enum DataKey {
     SubAccountAddress(Address),
     /// Total XLM (in stroops) held in the protocol maintenance reserve for keeper bounties.
     MaintenanceReserve,
+    /// Admin-configured Stellar Asset Contract address accepted as the
+    /// protocol reserve token for deposits and keeper bounty payouts.
+    ReserveToken,
     /// Last ledger sequence at which a keeper bounty was paid for a delegation.
     /// Used to enforce the per-delegation cooldown between consecutive claims.
     KeeperLastBountyLedger(u64),
@@ -2058,7 +2061,7 @@ impl DelegationRegistry {
 
         let mut records = Vec::new(&env);
         for id in user_dels.iter() {
-            if let Some(record) = Self::load_delegation_by_id(&env, id) {
+            if let Some(record) = Self::load_delegation(&env, id, &owner) {
                 Self::bump_delegation(&env, id, &record.owner);
                 records.push_back(record);
             }
@@ -3394,18 +3397,84 @@ impl DelegationRegistry {
 
     // ── Keeper Bounty Heartbeat Incentive ─────────────────────────────────────
 
-    /// Deposits XLM into the protocol maintenance reserve to fund keeper bounties.
+    /// Configures the reserve token used by the maintenance reserve and
+    /// keeper bounty payouts.
     ///
-    /// The caller transfers `amount_stroops` of native XLM to the contract via
+    /// Only the admin may call this. The token must not be the all-zero
+    /// sentinel address or the registry contract itself.
+    pub fn set_reserve_token(
+        env: Env,
+        admin: Address,
+        token: Address,
+    ) -> Result<(), DelegationError> {
+        admin.require_auth();
+
+        let stored_admin: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::Admin)
+            .ok_or(DelegationError::NotInitialized)?;
+
+        if admin != stored_admin {
+            return Err(DelegationError::NotAuthorized);
+        }
+
+        if is_zero_address(&env, &token) || token == env.current_contract_address() {
+            return Err(DelegationError::InvalidParam);
+        }
+
+        env.storage().instance().set(&DataKey::ReserveToken, &token);
+        env.storage()
+            .instance()
+            .extend_ttl(PERSISTENT_BUMP_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+        env.events().publish(
+            (EVENT_TOPIC_CONTRACT, symbol_short!("resv_tok")),
+            (admin, token),
+        );
+
+        Ok(())
+    }
+
+    /// Returns the configured reserve token, if any.
+    pub fn get_reserve_token(env: Env) -> Option<Address> {
+        env.storage().instance().get(&DataKey::ReserveToken)
+    }
+
+    /// Validates that `token` is the admin-configured reserve token.
+    fn verify_reserve_token(env: &Env, token: &Address) -> Result<(), DelegationError> {
+        if is_zero_address(env, token) || token == &env.current_contract_address() {
+            return Err(DelegationError::InvalidParam);
+        }
+
+        let configured: Address = env
+            .storage()
+            .instance()
+            .get(&DataKey::ReserveToken)
+            .ok_or(DelegationError::InvalidParam)?;
+
+        if token != &configured {
+            return Err(DelegationError::InvalidParam);
+        }
+
+        Ok(())
+    }
+
+    /// Deposits the configured reserve token into the protocol maintenance
+    /// reserve to fund keeper bounties.
+    ///
+    /// The caller transfers `amount_stroops` of `xlm_token` to the contract via
     /// a standard SAC `transfer` call before invoking this function. This entry
     /// point records the deposit in the reserve ledger so `bump_delegation_ttl_with_reward`
     /// can validate solvency before every payout.
     ///
     /// The admin address must authorize this call to prevent accidental or
     /// malicious reserve inflation without a corresponding on-chain transfer.
+    /// `xlm_token` must match the admin-configured [`DataKey::ReserveToken`].
     pub fn deposit_maintenance_reserve(
         env: Env,
         caller: Address,
+        xlm_token: Address,
         amount_stroops: i128,
     ) -> Result<i128, DelegationError> {
         caller.require_auth();
@@ -3419,6 +3488,8 @@ impl DelegationRegistry {
         if caller != admin {
             return Err(DelegationError::NotAuthorized);
         }
+
+        Self::verify_reserve_token(&env, &xlm_token)?;
 
         if amount_stroops <= 0 {
             return Err(DelegationError::InvalidAmount);
@@ -3469,10 +3540,7 @@ impl DelegationRegistry {
         env: Env,
         delegation_id: u64,
     ) -> Result<KeeperBountyStatus, DelegationError> {
-        let record: DelegationRecord = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Delegation(delegation_id))
+        let record: DelegationRecord = Self::load_delegation_by_id(&env, delegation_id)
             .ok_or(DelegationError::NotFound)?;
 
         let current_ledger = env.ledger().sequence();
@@ -3547,10 +3615,15 @@ impl DelegationRegistry {
         // bounty payment to an address they do not control.
         keeper.require_auth();
 
-        let record: DelegationRecord = env
-            .storage()
-            .persistent()
-            .get(&DataKey::Delegation(delegation_id))
+        // Reject the zero sentinel keeper and any token other than the
+        // admin-configured reserve token. This blocks a malicious keeper from
+        // pointing the payout at an arbitrary token contract.
+        if is_zero_address(&env, &keeper) {
+            return Err(DelegationError::InvalidParam);
+        }
+        Self::verify_reserve_token(&env, &xlm_token)?;
+
+        let record: DelegationRecord = Self::load_delegation_by_id(&env, delegation_id)
             .ok_or(DelegationError::NotFound)?;
 
         let current_ledger = env.ledger().sequence();
@@ -3602,12 +3675,21 @@ impl DelegationRegistry {
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
-        // Also refresh the owner's delegation index.
+        // Also refresh the owner's delegation index and the V2 owner/label
+        // index so both lookup paths stay alive together.
         env.storage().persistent().extend_ttl(
             &DataKey::UserDelegations(record.owner.clone()),
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+        let v2_key = DataKey::DelegationV2(record.owner.clone(), record.label.clone());
+        if env.storage().persistent().has(&v2_key) {
+            env.storage().persistent().extend_ttl(
+                &v2_key,
+                PERSISTENT_BUMP_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+        }
         // Keep the contract instance alive.
         env.storage()
             .instance()
