@@ -1,4 +1,4 @@
-use soroban_sdk::{contracttype, contracterror, contractevent, symbol_short!, Address, Env;};
+use soroban_sdk::{contracttype, symbol_short, Address, Env};
 
 /// Merchant verification tier.
 ///
@@ -110,7 +110,7 @@ pub fn dispute_rate_basis_points(stats: &MerchantStats) -> u32 {
     }
     let numerator = (stats.disputes as u64) * (BASIS_POINTS_DENOM as u64);
     let rate = numerator / (stats.total_transactions as u64);
-    rate as u32
+    (rate as u32).min(BASIS_POINTS_DENOM)
 }
 
 /// Return true when the merchant meets every requirement for the given tier.
@@ -160,7 +160,7 @@ pub fn apply_tier_update(
     env: &Env,
     merchant: &Address,
     previous_tier: MerchantTier,
-    stats: &MarchantStats,
+    stats: &MerchantStats,
 ) -> MerchantTier {
     let new_tier = evaluate_tier(stats);
     if new_tier != previous_tier {
@@ -181,7 +181,7 @@ pub fn apply_tier_update(
     new_tier
 }
 
-#[cfg(all(test, any()))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use soroban_sdk::{symbol_short!, Env as _, Symbol as _};
@@ -198,58 +198,58 @@ mod tests {
     #[test]
     fn unverified_when_no_history() {
         let s = stats(0, 0, 0, 0);
-        assert_eq(evaluate_tier(&s), MerchantTier::Unverified);
+        assert_eq!(evaluate_tier(&s), MerchantTier::Unverified);
     }
 
     #[test]
     fn bronze_threshold() {
         let s = stats(1_000 * 10_000_000, 0, 5, 500 * 10_000_000);
-        assert_eq(evaluate_tier(&s), MerchantTier::Bronze);
+        assert_eq!(evaluate_tier(&s), MerchantTier::Bronze);
     }
 
     #[test]
     fn gold_threshold() {
         let s = stats(10_000 * 10_000_000, 1, 100, 5_000 * 10_000_000);
-        assert_eq(evaluate_tier(&s), MerchantTier::Gold);
+        assert_eq!(evaluate_tier(&s), MerchantTier::Gold);
     }
 
     #[test]
     fn platinum_threshold() {
         let s = stats(50_000 * 10_000_000, 2, 500, 20_000 * 10_000_000);
-        assert_eq(evaluate_tier(&s), MerchantTier::Platinum);
+        assert_eq!(evaluate_tier(&s), MerchantTier::Platinum);
     }
 
     #[test]
     fn dispute_spike_downgrades() {
         // Gold-level volume and bond, but dispute rate above 1%.
         let s = stats(10_000 * 10_000_000, 2, 100, 5_000 * 10_000_000);
-        assert_eq(evaluate_tier(&s), MerchantTier::Silver);
+        assert_eq!(evaluate_tier(&s), MerchantTier::Silver);
     }
 
     #[test]
     fn dispute_rate_computation() {
         let s = stats(0, 1, 100, 0);
-        assert_eq(dispute_rate_basis_points(&s), 100);
+        assert_eq!(dispute_rate_basis_points(&s), 100);
     }
 
     #[test]
     fn event_emitted_on_transition() {
         let env = Env::default();
-        let merchant = Address::generate(&testutils::env::Default::default());
+        let merchant = Address::generate(&env);
         let s = stats(1_000 * 10_000_000, 0, 5, 500 * 10_000_000);
         let new = apply_tier_update(&env, &merchant, MerchantTier::Unverified, &s);
-        assert_eq(new, MerchantTier::Bronze);
+        assert_eq!(new, MerchantTier::Bronze);
         let events = env.events().all();
-        assert_eq(events.len(), 1);
+        assert_eq!(events.len(), 1);
     }
 
     #[test]
     fn no_event_when_unchanged() {
         let env = Env::default();
-        let merchant = Address::generate(&testutils::env::Default::default());
+        let merchant = Address::generate(&env);
         let s = stats(0, 0, 0, 0);
         let new = apply_tier_update(&env, &merchant, MerchantTier::Unverified, &s);
-        assert_eq(new, MerchantTier::Unverified);
-        assert_eq(env.events().all().len(), 0);
+        assert_eq!(new, MerchantTier::Unverified);
+        assert_eq!(env.events().all().len(), 0);
     }
 }
