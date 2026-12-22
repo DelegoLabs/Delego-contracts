@@ -177,7 +177,7 @@ fn test_revoked_permission_invalidates_signed_relay() {
         &s.delegate,
         &BytesN::from_array(&s.env, &signing_key.verifying_key().to_bytes()),
     );
-    s.permissions.revoke(&s.owner, &s.delegate).unwrap();
+    s.permissions.revoke(&s.owner, &s.delegate);
 
     let expiration_ledger = s.env.ledger().sequence() + 100;
     let message = RelayedSpendMessage {

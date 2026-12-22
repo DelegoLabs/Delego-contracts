@@ -97,7 +97,7 @@ fn setup<'a>() -> Fixture<'a> {
         .address();
     let lst = env.register(MockLst, ());
 
-    client.add_token(&admin, &token).unwrap();
+    assert!(client.add_token(&admin, &token));
     client.set_lst_whitelisted(&admin, &lst, &true);
     MockLstClient::new(&env, &lst).mint(&buyer, &1_000);
 
