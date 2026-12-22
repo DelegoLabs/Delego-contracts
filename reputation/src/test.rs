@@ -3526,3 +3526,69 @@ fn review_commitments_are_independent_per_escrow_id() {
     assert_eq!(second.escrow_id, 201);
     assert_eq!(second.rating, 60);
 }
+
+// --- Snapshot wiring for verified review paths (issue #776) ---
+
+fn last_event_is_snapshot_checkpoint(
+    env: &Env,
+    merchant: &Address,
+) -> Option<crate::ReputationSnapshot> {
+    use soroban_sdk::TryIntoVal;
+    env.events().all().iter().find_map(|(_, topics, data)| {
+        let second = topic_symbol(env, topics.get(1)?)?;
+        if topics.len() == 3
+            && topic_symbol(env, topics.get(0)?) == Some(symbol_short!("reput"))
+            && second == Symbol::new(env, "snapshot")
+            && topic_address(env, topics.get(2)?).as_ref() == Some(merchant)
+        {
+            data.try_into_val(env).ok()
+        } else {
+            None
+        }
+    })
+}
+
+#[test]
+fn submit_verified_review_updates_snapshot_and_emits_checkpoint_event() {
+    let env = Env::default();
+    let (client, _contract_id, escrow_contract, buyer, seller) = setup_review_commitment(&env);
+    let proof = crate::VerifiedReviewProof {
+        escrow_id: 300,
+        escrow_contract,
+        order_hash: BytesN::from_array(&env, &[0u8; 32]),
+    };
+
+    assert_eq!(client.get_snapshot_score(&seller), (0, 0));
+    client.submit_verified_review(&buyer, &seller, &proof, &80u32);
+
+    // Counted exactly once even though it routes through `record_review`.
+    assert_eq!(client.get_snapshot_score(&seller), (80, 1));
+    let snap = client.get_reputation_snapshot(&seller).unwrap();
+    assert_eq!(snap.merchant, seller);
+    assert_eq!(snap.review_count, 1);
+    assert_eq!(snap.cumulative_score, 80);
+    assert_eq!(last_event_is_snapshot_checkpoint(&env, &seller), Some(snap));
+}
+
+#[test]
+fn record_review_updates_snapshot_once_and_rejects_duplicates_without_recount() {
+    let env = Env::default();
+    let (client, _contract_id, _escrow, buyer, seller) = setup_review_commitment(&env);
+    let hash = BytesN::from_array(&env, &[1u8; 32]);
+
+    client.record_review(&buyer, &seller, &400u64, &60u32, &hash, &true);
+    assert_eq!(client.get_snapshot_score(&seller), (60, 1));
+    assert!(last_event_is_snapshot_checkpoint(&env, &seller).is_some());
+
+    // Within the weekly interval the review is buffered, not checkpointed.
+    env.ledger().with_mut(|l| l.sequence_number += 10);
+    client.record_review(&buyer, &seller, &401u64, &100u32, &hash, &true);
+    assert_eq!(client.get_snapshot_score(&seller), (160, 2));
+    assert_eq!(client.get_reputation_snapshot(&seller).unwrap().review_count, 1);
+    assert!(last_event_is_snapshot_checkpoint(&env, &seller).is_none());
+
+    // A duplicate commitment fails and must not touch the totals.
+    let dup = client.try_record_review(&buyer, &seller, &401u64, &20u32, &hash, &true);
+    assert_eq!(dup, Err(Ok(ReputationError::DuplicateReviewCommitment)));
+    assert_eq!(client.get_snapshot_score(&seller), (160, 2));
+}

@@ -82,6 +82,11 @@ fn write_balance(env: &Env, sponsor: &Address, balance: i128) {
     extend_sponsorship_ttl(env, &key);
 }
 
+fn remove_balance(env: &Env, sponsor: &Address) {
+    let key = SponsorshipDataKey::Balance(sponsor.clone());
+    env.storage().persistent().remove(&key);
+}
+
 /// Creates or replaces `sponsor`'s policy. The caller must have already
 /// authorized `sponsor`.
 pub fn configure(
@@ -181,7 +186,8 @@ pub fn charge_fee(
 }
 
 /// Deactivates `sponsor`'s sponsorship policy so no further relayer fees or
-/// deposits can be processed until reconfigured. Requires `sponsor` auth.
+/// deposits can be processed until reconfigured or reactivated. Requires
+/// `sponsor` auth.
 pub fn deactivate(env: &Env, sponsor: &Address) -> Result<(), PermissionError> {
     sponsor.require_auth();
     let mut policy = read_policy(env, sponsor).ok_or(PermissionError::NotFound)?;
@@ -194,6 +200,53 @@ pub fn deactivate(env: &Env, sponsor: &Address) -> Result<(), PermissionError> {
     env.events().publish(
         (symbol_short!("perm"), symbol_short!("gas_deact")),
         (sponsor.clone(), policy.relayer),
+    );
+    Ok(())
+}
+
+/// Reactivates a previously deactivated sponsorship policy for `sponsor`
+/// without overwriting `remaining_tx_count` or balance. Requires `sponsor` auth.
+pub fn reactivate_sponsorship(env: &Env, sponsor: &Address) -> Result<(), PermissionError> {
+    sponsor.require_auth();
+    let mut policy = read_policy(env, sponsor).ok_or(PermissionError::NotFound)?;
+    if policy.active {
+        return Err(PermissionError::AlreadyActive);
+    }
+    policy.active = true;
+    write_policy(env, sponsor, &policy);
+
+    env.events().publish(
+        (symbol_short!("perm"), symbol_short!("gas_react")),
+        (sponsor.clone(), policy.relayer),
+    );
+    Ok(())
+}
+
+/// Updates `max_fee_per_tx_stroops` and adds `additional_tx_count` to
+/// `remaining_tx_count` on `sponsor`'s policy without resetting balance or
+/// active state. Requires `sponsor` auth.
+pub fn update_sponsorship_limits(
+    env: &Env,
+    sponsor: &Address,
+    max_fee_per_tx_stroops: i128,
+    additional_tx_count: u32,
+) -> Result<(), PermissionError> {
+    sponsor.require_auth();
+    if max_fee_per_tx_stroops <= 0 {
+        return Err(PermissionError::InvalidParam);
+    }
+    let mut policy = read_policy(env, sponsor).ok_or(PermissionError::NotFound)?;
+    let updated_tx_count = policy
+        .remaining_tx_count
+        .checked_add(additional_tx_count)
+        .ok_or(PermissionError::InvalidParam)?;
+    policy.max_fee_per_tx_stroops = max_fee_per_tx_stroops;
+    policy.remaining_tx_count = updated_tx_count;
+    write_policy(env, sponsor, &policy);
+
+    env.events().publish(
+        (symbol_short!("perm"), symbol_short!("gas_lim")),
+        (sponsor.clone(), max_fee_per_tx_stroops, updated_tx_count),
     );
     Ok(())
 }
@@ -223,7 +276,11 @@ pub fn withdraw(
         return Err(PermissionError::ExceedsTotalLimit);
     }
 
-    write_balance(env, sponsor, new_balance);
+    if new_balance == 0 {
+        remove_balance(env, sponsor);
+    } else {
+        write_balance(env, sponsor, new_balance);
+    }
     token::Client::new(env, token).transfer(&env.current_contract_address(), sponsor, &amount);
 
     env.events().publish(
@@ -771,5 +828,178 @@ mod tests {
         );
         assert_eq!(client.get_sponsorship_balance(&s.sponsor), 0);
         assert_eq!(token_client.balance(&s.sponsor), 1_000_000);
+    }
+
+    #[test]
+    fn test_reactivate_sponsorship_preserves_state_and_emits_event() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+        let s = setup_sponsorship(10_000, 4);
+        let client = PermissionsContractClient::new(&s.env, &s.client_id);
+
+        client.fund_sponsorship(&s.sponsor, &30_000);
+        client.charge_sponsored_fee(&s.sponsor, &s.relayer, &5_000);
+        assert_eq!(client.get_sponsorship_balance(&s.sponsor), 25_000);
+        assert_eq!(
+            client.get_sponsorship_policy(&s.sponsor).unwrap().remaining_tx_count,
+            3
+        );
+
+        // Already active cannot be reactivated.
+        assert_eq!(
+            client.try_reactivate_sponsorship(&s.sponsor),
+            Err(Ok(PermissionError::AlreadyActive))
+        );
+
+        client.deactivate_sponsorship(&s.sponsor);
+        assert!(!client.get_sponsorship_policy(&s.sponsor).unwrap().active);
+
+        // Unconfigured sponsor rejected.
+        let stranger = Address::generate(&s.env);
+        assert_eq!(
+            client.try_reactivate_sponsorship(&stranger),
+            Err(Ok(PermissionError::NotFound))
+        );
+
+        client.reactivate_sponsorship(&s.sponsor);
+        let events = s.env.events().all();
+        assert!(events.iter().any(|(_, topics, _)| {
+            if topics.len() == 2 {
+                let t0: Result<soroban_sdk::Symbol, _> = soroban_sdk::TryIntoVal::try_into_val(
+                    &topics.get(0).unwrap(),
+                    &s.env,
+                );
+                let t1: Result<soroban_sdk::Symbol, _> = soroban_sdk::TryIntoVal::try_into_val(
+                    &topics.get(1).unwrap(),
+                    &s.env,
+                );
+                t0 == Ok(symbol_short!("perm")) && t1 == Ok(symbol_short!("gas_react"))
+            } else {
+                false
+            }
+        }));
+
+        let policy = client.get_sponsorship_policy(&s.sponsor).unwrap();
+        assert!(policy.active);
+        assert_eq!(policy.remaining_tx_count, 3);
+        assert_eq!(policy.max_fee_per_tx_stroops, 10_000);
+        assert_eq!(client.get_sponsorship_balance(&s.sponsor), 25_000);
+
+        s.env.as_contract(&s.client_id, || {
+            let policy_ttl = s
+                .env
+                .storage()
+                .persistent()
+                .get_ttl(&SponsorshipDataKey::Policy(s.sponsor.clone()));
+            assert!(policy_ttl >= SPONSORSHIP_TTL_THRESHOLD);
+        });
+
+        // Charges resume after reactivation.
+        assert_eq!(
+            client.charge_sponsored_fee(&s.sponsor, &s.relayer, &4_000),
+            21_000
+        );
+        assert_eq!(
+            client.get_sponsorship_policy(&s.sponsor).unwrap().remaining_tx_count,
+            2
+        );
+    }
+
+    #[test]
+    fn test_update_sponsorship_limits_adjusts_cap_and_tops_up_tx_count() {
+        use soroban_sdk::testutils::storage::Persistent as _;
+        let s = setup_sponsorship(10_000, 2);
+        let client = PermissionsContractClient::new(&s.env, &s.client_id);
+
+        client.fund_sponsorship(&s.sponsor, &50_000);
+
+        // Update cap only (additional_tx_count = 0).
+        client.update_sponsorship_limits(&s.sponsor, &25_000, &0);
+        let p = client.get_sponsorship_policy(&s.sponsor).unwrap();
+        assert_eq!(p.max_fee_per_tx_stroops, 25_000);
+        assert_eq!(p.remaining_tx_count, 2);
+        assert!(p.active);
+        assert_eq!(client.get_sponsorship_balance(&s.sponsor), 50_000);
+
+        // Update cap and top up remaining_tx_count.
+        client.update_sponsorship_limits(&s.sponsor, &15_000, &5);
+        let events = s.env.events().all();
+        assert!(events.iter().any(|(_, topics, _)| {
+            if topics.len() == 2 {
+                let t0: Result<soroban_sdk::Symbol, _> = soroban_sdk::TryIntoVal::try_into_val(
+                    &topics.get(0).unwrap(),
+                    &s.env,
+                );
+                let t1: Result<soroban_sdk::Symbol, _> = soroban_sdk::TryIntoVal::try_into_val(
+                    &topics.get(1).unwrap(),
+                    &s.env,
+                );
+                t0 == Ok(symbol_short!("perm")) && t1 == Ok(symbol_short!("gas_lim"))
+            } else {
+                false
+            }
+        }));
+
+        let p = client.get_sponsorship_policy(&s.sponsor).unwrap();
+        assert_eq!(p.max_fee_per_tx_stroops, 15_000);
+        assert_eq!(p.remaining_tx_count, 7);
+
+        s.env.as_contract(&s.client_id, || {
+            let policy_ttl = s
+                .env
+                .storage()
+                .persistent()
+                .get_ttl(&SponsorshipDataKey::Policy(s.sponsor.clone()));
+            assert!(policy_ttl >= SPONSORSHIP_TTL_THRESHOLD);
+        });
+
+        // Invalid max fee and u32 overflow rejected.
+        assert_eq!(
+            client.try_update_sponsorship_limits(&s.sponsor, &0, &1),
+            Err(Ok(PermissionError::InvalidParam))
+        );
+        assert_eq!(
+            client.try_update_sponsorship_limits(&s.sponsor, &-5, &1),
+            Err(Ok(PermissionError::InvalidParam))
+        );
+        assert_eq!(
+            client.try_update_sponsorship_limits(&s.sponsor, &15_000, &u32::MAX),
+            Err(Ok(PermissionError::InvalidParam))
+        );
+
+        // Unconfigured sponsor rejected.
+        let stranger = Address::generate(&s.env);
+        assert_eq!(
+            client.try_update_sponsorship_limits(&stranger, &10_000, &1),
+            Err(Ok(PermissionError::NotFound))
+        );
+    }
+
+    #[test]
+    fn test_withdraw_sponsorship_removes_zero_balance_key() {
+        let s = setup_sponsorship(10_000, 5);
+        let client = PermissionsContractClient::new(&s.env, &s.client_id);
+
+        client.fund_sponsorship(&s.sponsor, &40_000);
+        client.withdraw_sponsorship(&s.sponsor, &s.fee_token, &15_000);
+        s.env.as_contract(&s.client_id, || {
+            assert!(s
+                .env
+                .storage()
+                .persistent()
+                .has(&SponsorshipDataKey::Balance(s.sponsor.clone())));
+        });
+
+        assert_eq!(
+            client.withdraw_sponsorship(&s.sponsor, &s.fee_token, &25_000),
+            0
+        );
+        assert_eq!(client.get_sponsorship_balance(&s.sponsor), 0);
+        s.env.as_contract(&s.client_id, || {
+            assert!(!s
+                .env
+                .storage()
+                .persistent()
+                .has(&SponsorshipDataKey::Balance(s.sponsor.clone())));
+        });
     }
 }

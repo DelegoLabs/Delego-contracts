@@ -1997,6 +1997,63 @@ fn test_admin_transfer_emits_propose_and_transfer_events() {
 }
 
 #[test]
+fn test_get_proposed_admin_returns_pending_proposal() {
+    let (env, client, _, _, _, _) = setup();
+    env.mock_all_auths();
+
+    assert_eq!(client.get_proposed_admin(), None);
+    let successor = Address::generate(&env);
+    client.propose_admin(&successor);
+    assert_eq!(client.get_proposed_admin(), Some(successor));
+}
+
+#[test]
+fn test_cancel_admin_proposal_clears_pending_proposal() {
+    let (env, client, _, _, _, _) = setup();
+    env.mock_all_auths();
+
+    let successor = Address::generate(&env);
+    client.propose_admin(&successor);
+    assert!(client.cancel_admin_proposal());
+    assert_eq!(client.get_proposed_admin(), None);
+    assert_eq!(
+        client.try_accept_admin(),
+        Err(Ok(DelegationError::NoPendingAdmin))
+    );
+
+    let events = env.events().all();
+    assert!(events.iter().any(|(_, topics, _)| {
+        let t: soroban_sdk::Vec<soroban_sdk::Val> = topics;
+        t.len() >= 2
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).ok()
+                == Some(symbol_short!("adm_cncl"))
+    }));
+}
+
+#[test]
+fn test_cancel_admin_proposal_without_proposal_returns_error() {
+    let (env, client, _, _, _, _) = setup();
+    env.mock_all_auths();
+
+    assert_eq!(
+        client.try_cancel_admin_proposal(),
+        Err(Ok(DelegationError::NoPendingAdmin))
+    );
+}
+
+#[test]
+fn test_propose_admin_rejects_current_admin() {
+    let (env, client, admin, _, _, _) = setup();
+    env.mock_all_auths();
+
+    assert_eq!(
+        client.try_propose_admin(&admin),
+        Err(Ok(DelegationError::InvalidParam))
+    );
+    assert_eq!(client.get_proposed_admin(), None);
+}
+
+#[test]
 fn test_create_delegation_zero_ttl_rejected() {
     let (env, client, _, owner, agent_id, permissions_contract) = setup();
     env.mock_all_auths();
@@ -4735,7 +4792,7 @@ fn test_remove_delegation_keepers_requires_owner_auth() {
     client.set_delegation_keepers(&id, &primary, &secondary);
 
     let other = Address::generate(&env);
-    let result = client.try_remove_delegation_keepers(&id, &other);
+    let result = client.try_remove_delegation_keepers(&id);
     assert_eq!(result, Err(Ok(DelegationError::NotAuthorized)));
 }
 
@@ -4763,11 +4820,12 @@ fn test_resolve_execution_keeper_rejects_expired_delegation() {
 
     let label = Symbol::new(&env, "Expired_Keepers");
     let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100);
-    env.ledger().set_sequence_number(200);
 
     let primary = Address::generate(&env);
     let secondary = Address::generate(&env);
     client.set_delegation_keepers(&id, &primary, &secondary);
+
+    env.ledger().set_sequence_number(200);
 
     let result = client.try_resolve_execution_keeper(&id);
     assert_eq!(result, Err(Ok(DelegationError::Expired)));
@@ -4809,4 +4867,6 @@ fn test_resolve_execution_keeper_still_works_after_clearing_keepers() {
     // Now resolve_execution_keeper should return KeepersNotConfigured
     let result = client.try_resolve_execution_keeper(&id);
     assert_eq!(result, Err(Ok(DelegationError::KeepersNotConfigured)));
+}
+
 }
