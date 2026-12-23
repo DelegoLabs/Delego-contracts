@@ -3035,3 +3035,312 @@ fn test_merchant_cancellation_without_config_errors() {
         Err(Ok(MarketplaceError::CancellationPenaltyMissing))
     );
 }
+
+// ---------------------------------------------------------------------------
+// Issue #887 — SKU inventory authorization and stock-minting guards
+// ---------------------------------------------------------------------------
+
+/// Helper: register a merchant and create a SKU with the given initial stock.
+/// Returns `(merchant_id, merchant_owner)`.
+fn setup_sku_merchant(
+    f: &TestFixture,
+    store_name: &str,
+    sku: &str,
+    initial_stock: u64,
+) -> (u64, Address) {
+    let merchant_addr = Address::generate(&f.env);
+    let params = RegisterParams {
+        name: String::from_str(&f.env, store_name),
+        description: String::from_str(&f.env, "Test store for SKU guards"),
+        category: symbol_short!("tools"),
+        image_url: String::from_str(&f.env, "https://cdn.example.com/logo.png"),
+        metadata: None,
+        metadata_uri: None,
+        required_verifications: 1,
+    };
+    let merchant_id =
+        crate::testutil::register_merchant_with_deposit(&f.env, &f.client, &merchant_addr, &params);
+    f.client
+        .create_sku_inventory(
+            &merchant_addr,
+            &merchant_id,
+            &String::from_str(&f.env, sku),
+            &initial_stock,
+        )
+        .unwrap();
+    (merchant_id, merchant_addr)
+}
+
+// --- decrement_sku_stock ---
+
+#[test]
+fn test_decrement_sku_stock_unauthorized_caller_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, _owner) = setup_sku_merchant(&f, "DecrStore001", "SKU-DEC-01", 100);
+    let stranger = Address::generate(&f.env);
+
+    let result = f.client.try_decrement_sku_stock(
+        &stranger,
+        &merchant_id,
+        &String::from_str(&f.env, "SKU-DEC-01"),
+        &10u64,
+    );
+    assert_eq!(result, Err(Ok(MarketplaceError::Unauthorized)));
+}
+
+#[test]
+fn test_decrement_sku_stock_owner_succeeds() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "DecrStore002", "SKU-DEC-02", 50);
+
+    let remaining = f
+        .client
+        .decrement_sku_stock(
+            &owner,
+            &merchant_id,
+            &String::from_str(&f.env, "SKU-DEC-02"),
+            &20u64,
+        )
+        .unwrap();
+    assert_eq!(remaining, 30);
+}
+
+#[test]
+fn test_decrement_sku_stock_admin_succeeds() {
+    let f = TestFixture::setup();
+    let (merchant_id, _owner) = setup_sku_merchant(&f, "DecrStore003", "SKU-DEC-03", 50);
+
+    let remaining = f
+        .client
+        .decrement_sku_stock(
+            &f.admin,
+            &merchant_id,
+            &String::from_str(&f.env, "SKU-DEC-03"),
+            &5u64,
+        )
+        .unwrap();
+    assert_eq!(remaining, 45);
+}
+
+#[test]
+fn test_decrement_sku_stock_zero_quantity_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "DecrStore004", "SKU-DEC-04", 50);
+
+    let result = f.client.try_decrement_sku_stock(
+        &owner,
+        &merchant_id,
+        &String::from_str(&f.env, "SKU-DEC-04"),
+        &0u64,
+    );
+    assert_eq!(result, Err(Ok(MarketplaceError::InvalidSku)));
+}
+
+// --- reserve_sku_stock ---
+
+#[test]
+fn test_reserve_sku_stock_unauthorized_caller_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, _owner) = setup_sku_merchant(&f, "RsvStore001", "SKU-RSV-01", 100);
+    let stranger = Address::generate(&f.env);
+
+    let result = f.client.try_reserve_sku_stock(
+        &stranger,
+        &merchant_id,
+        &String::from_str(&f.env, "SKU-RSV-01"),
+        &10u64,
+    );
+    assert_eq!(result, Err(Ok(MarketplaceError::Unauthorized)));
+}
+
+#[test]
+fn test_reserve_sku_stock_inactive_sku_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "RsvStore002", "SKU-RSV-02", 100);
+    let sku = String::from_str(&f.env, "SKU-RSV-02");
+
+    // Deactivate the SKU then try to reserve
+    f.client
+        .set_sku_active_status(&owner, &merchant_id, &sku, &false)
+        .unwrap();
+
+    let result = f
+        .client
+        .try_reserve_sku_stock(&owner, &merchant_id, &sku, &10u64);
+    assert_eq!(result, Err(Ok(MarketplaceError::InvalidSku)));
+}
+
+#[test]
+fn test_reserve_sku_stock_zero_quantity_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "RsvStore003", "SKU-RSV-03", 100);
+
+    let result = f.client.try_reserve_sku_stock(
+        &owner,
+        &merchant_id,
+        &String::from_str(&f.env, "SKU-RSV-03"),
+        &0u64,
+    );
+    assert_eq!(result, Err(Ok(MarketplaceError::InvalidSku)));
+}
+
+// --- release_sku_stock ---
+
+#[test]
+fn test_release_sku_stock_unauthorized_caller_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "RelStore001", "SKU-REL-01", 100);
+    let sku = String::from_str(&f.env, "SKU-REL-01");
+
+    // Reserve first (legitimately) so there is something to release
+    f.client
+        .reserve_sku_stock(&owner, &merchant_id, &sku, &30u64)
+        .unwrap();
+
+    let stranger = Address::generate(&f.env);
+    let result = f
+        .client
+        .try_release_sku_stock(&stranger, &merchant_id, &sku, &10u64);
+    assert_eq!(result, Err(Ok(MarketplaceError::Unauthorized)));
+}
+
+#[test]
+fn test_release_sku_stock_quantity_exceeds_reserved_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "RelStore002", "SKU-REL-02", 100);
+    let sku = String::from_str(&f.env, "SKU-REL-02");
+
+    // Reserve 10, then attempt to release 20 — must not mint stock
+    f.client
+        .reserve_sku_stock(&owner, &merchant_id, &sku, &10u64)
+        .unwrap();
+    let result = f
+        .client
+        .try_release_sku_stock(&owner, &merchant_id, &sku, &20u64);
+    assert_eq!(result, Err(Ok(MarketplaceError::InsufficientStock)));
+
+    // Verify stock was not minted: available_stock must still be 90 (100 − 10)
+    let inv = f.client.get_sku_inventory(&merchant_id, &sku).unwrap();
+    assert_eq!(inv.available_stock, 90);
+    assert_eq!(inv.reserved_stock, 10);
+}
+
+#[test]
+fn test_release_sku_stock_zero_quantity_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "RelStore003", "SKU-REL-03", 100);
+    let sku = String::from_str(&f.env, "SKU-REL-03");
+
+    f.client
+        .reserve_sku_stock(&owner, &merchant_id, &sku, &10u64)
+        .unwrap();
+    let result = f
+        .client
+        .try_release_sku_stock(&owner, &merchant_id, &sku, &0u64);
+    assert_eq!(result, Err(Ok(MarketplaceError::InvalidSku)));
+}
+
+#[test]
+fn test_release_sku_stock_exact_reserved_succeeds() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "RelStore004", "SKU-REL-04", 50);
+    let sku = String::from_str(&f.env, "SKU-REL-04");
+
+    f.client
+        .reserve_sku_stock(&owner, &merchant_id, &sku, &30u64)
+        .unwrap();
+    f.client
+        .release_sku_stock(&owner, &merchant_id, &sku, &30u64)
+        .unwrap();
+
+    let inv = f.client.get_sku_inventory(&merchant_id, &sku).unwrap();
+    assert_eq!(inv.reserved_stock, 0);
+    assert_eq!(inv.available_stock, 50);
+}
+
+// --- confirm_sku_sale ---
+
+#[test]
+fn test_confirm_sku_sale_unauthorized_caller_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "CnfStore001", "SKU-CNF-01", 100);
+    let sku = String::from_str(&f.env, "SKU-CNF-01");
+
+    f.client
+        .reserve_sku_stock(&owner, &merchant_id, &sku, &20u64)
+        .unwrap();
+
+    let stranger = Address::generate(&f.env);
+    let result = f
+        .client
+        .try_confirm_sku_sale(&stranger, &merchant_id, &sku, &10u64);
+    assert_eq!(result, Err(Ok(MarketplaceError::Unauthorized)));
+}
+
+#[test]
+fn test_confirm_sku_sale_quantity_exceeds_reserved_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "CnfStore002", "SKU-CNF-02", 100);
+    let sku = String::from_str(&f.env, "SKU-CNF-02");
+
+    // Reserve 5, then try to confirm 10 — must not inflate total_sold
+    f.client
+        .reserve_sku_stock(&owner, &merchant_id, &sku, &5u64)
+        .unwrap();
+    let result = f
+        .client
+        .try_confirm_sku_sale(&owner, &merchant_id, &sku, &10u64);
+    assert_eq!(result, Err(Ok(MarketplaceError::InsufficientStock)));
+
+    // total_sold must remain at zero; reserved_stock must still be 5
+    let inv = f.client.get_sku_inventory(&merchant_id, &sku).unwrap();
+    assert_eq!(inv.total_sold, 0);
+    assert_eq!(inv.reserved_stock, 5);
+}
+
+#[test]
+fn test_confirm_sku_sale_zero_quantity_rejected() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "CnfStore003", "SKU-CNF-03", 100);
+    let sku = String::from_str(&f.env, "SKU-CNF-03");
+
+    f.client
+        .reserve_sku_stock(&owner, &merchant_id, &sku, &10u64)
+        .unwrap();
+    let result = f
+        .client
+        .try_confirm_sku_sale(&owner, &merchant_id, &sku, &0u64);
+    assert_eq!(result, Err(Ok(MarketplaceError::InvalidSku)));
+}
+
+#[test]
+fn test_confirm_sku_sale_emits_event_and_updates_inventory() {
+    let f = TestFixture::setup();
+    let (merchant_id, owner) = setup_sku_merchant(&f, "CnfStore004", "SKU-CNF-04", 100);
+    let sku = String::from_str(&f.env, "SKU-CNF-04");
+
+    f.client
+        .reserve_sku_stock(&owner, &merchant_id, &sku, &25u64)
+        .unwrap();
+    f.client
+        .confirm_sku_sale(&owner, &merchant_id, &sku, &25u64)
+        .unwrap();
+
+    let inv = f.client.get_sku_inventory(&merchant_id, &sku).unwrap();
+    assert_eq!(inv.reserved_stock, 0);
+    assert_eq!(inv.total_sold, 25);
+
+    // Verify SkuSaleConfirmedEvent was emitted
+    let events = f.env.events().all();
+    let sale_events: soroban_sdk::Vec<_> = events
+        .iter()
+        .filter(|(topics, _)| {
+            topics
+                .get(1)
+                .map(|t| t == soroban_sdk::Val::from(symbol_short!("sku_sold")))
+                .unwrap_or(false)
+        })
+        .collect();
+    // At least one sku_sold event must have been emitted
+    assert!(!sale_events.is_empty());
+}

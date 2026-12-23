@@ -165,6 +165,7 @@ pub struct TreasurySplitConfig {
 pub struct LiquidationReserve {
     pub merchant: Address,
     pub order_id: u64,
+    pub token: Address,
     pub reserve_amount: i128,
     pub unlock_ledger: u32,
 }
@@ -382,63 +383,63 @@ pub enum MarketplaceError {
     /// Price timestamp is older than the allowed staleness threshold or from the future.
     StaleOraclePrice = 5030,
     /// Insufficient registration deposit provided
-    InsufficientDeposit = 4022,
+    InsufficientDeposit = 5041,
     /// Cannot refund deposit while merchant has open escrows
-    HasOpenEscrows = 4023,
+    HasOpenEscrows = 5042,
     /// Deposit already refunded or does not exist
-    DepositNotFound = 4024,
+    DepositNotFound = 5043,
     /// No appeal bond found for this merchant.
-    AppealNotFound = 4025,
+    AppealNotFound = 5044,
     /// Appeal has already been resolved and cannot be resolved again.
-    AppealAlreadyResolved = 4026,
+    AppealAlreadyResolved = 5045,
     /// The treasury address for slashed bonds has not been configured.
-    TreasuryNotSet = 4027,
+    TreasuryNotSet = 5046,
     /// The token used for appeal bonds has not been configured.
-    AppealBondTokenNotSet = 4028,
+    AppealBondTokenNotSet = 5047,
     /// The merchant storefront is inactive (winding down / deactivated).
-    MerchantInactive = 4029,
+    MerchantInactive = 5048,
     /// Merchant must be in Suspended status to file an appeal.
-    MerchantNotSuspended = 4030,
+    MerchantNotSuspended = 5049,
     /// A pending (Pending) appeal bond already exists for this merchant.
-    AppealAlreadyPending = 4031,
+    AppealAlreadyPending = 5050,
     /// Bond amount must be greater than zero.
-    ZeroBondAmount = 4032,
+    ZeroBondAmount = 5051,
     /// Category proposal not found.
-    CategoryProposalNotFound = 4033,
+    CategoryProposalNotFound = 5052,
     /// Category proposal expired.
-    CategoryProposalExpired = 4034,
+    CategoryProposalExpired = 5053,
     /// Category already voted.
-    CategoryAlreadyVoted = 4035,
+    CategoryAlreadyVoted = 5054,
     /// Merchant not verified for this operation.
-    MerchantNotVerified = 4036,
+    MerchantNotVerified = 5055,
     /// Active orders pending while attempting closure.
-    ActiveOrdersPending = 4037,
+    ActiveOrdersPending = 5056,
     /// SKU inventory not found.
-    SkuNotFound = 4038,
+    SkuNotFound = 5057,
     /// A maintenance window is already active for this merchant.
-    MaintenanceActive = 4039,
+    MaintenanceActive = 5058,
     /// Invalid maintenance window configuration.
-    InvalidMaintenanceWindow = 4040,
+    InvalidMaintenanceWindow = 5059,
     /// Insufficient stock available for the requested quantity.
-    InsufficientStock = 4041,
+    InsufficientStock = 5060,
     /// Invalid SKU ID format or parameters.
-    InvalidSku = 4042,
+    InvalidSku = 5061,
     /// Treasury split configuration has not been set.
-    TreasurySplitNotConfigured = 4044,
+    TreasurySplitNotConfigured = 5062,
     /// Treasury split basis points do not sum to exactly 10,000.
-    InvalidTreasurySplit = 4045,
+    InvalidTreasurySplit = 5063,
     /// Liquidation reserve not found for the given order.
-    ReserveNotFound = 4046,
+    ReserveNotFound = 5064,
     /// Liquidation reserve is still locked until its maturity ledger.
-    ReserveLocked = 4047,
+    ReserveLocked = 5065,
     /// The requested SKU quantity exceeds available stock.
-    OutOfStock = 4049,
+    OutOfStock = 5066,
     /// Batch exceeds the maximum allowed listing count.
-    BatchTooLarge = 4048,
+    BatchTooLarge = 5067,
     /// No [`CancellationPenaltyConfig`] has been set by the admin yet.
-    CancellationPenaltyMissing = 4050,
+    CancellationPenaltyMissing = 5068,
     /// Storefront metadata updates are blocked while the merchant is suspended.
-    MerchantSuspended = 4051,
+    MerchantSuspended = 5069,
     /// No dispute reserve pool has been configured for this merchant (issue #509).
     ReservePoolNotFound = 5031,
     /// Merchant's reserve balance does not cover the active escrow liability
@@ -783,6 +784,16 @@ pub struct SkuStockReleasedEvent {
     pub available_stock: u64,
 }
 
+/// Emitted when a reserved SKU sale is confirmed (reserved → sold).
+#[contracttype]
+#[derive(Clone, Debug)]
+pub struct SkuSaleConfirmedEvent {
+    pub merchant_id: u64,
+    pub sku: String,
+    pub quantity: u32,
+    pub total_sold: u64,
+}
+
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct VerifierAddedEvent {
@@ -891,6 +902,14 @@ pub struct ReserveOrderSettledEvent {
     pub reporter: Address,
     pub order_amount: i128,
     pub new_active_liability: i128,
+}
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GovernanceStakeUpdatedEvent {
+    pub merchant: Address,
+    pub previous_stake: i128,
+    pub new_stake: i128,
 }
 
 #[contracttype]
@@ -2975,8 +2994,7 @@ impl MarketplaceContract {
 
     /// Sets the staked platform governance token amount for a merchant address.
     ///
-    /// Callable by the platform admin or the merchant address itself to record
-    /// governance stake used for commission fee discounts.
+    /// Callable by the platform admin only to record governance stake used for commission fee discounts.
     pub fn set_governance_stake(
         env: Env,
         caller: Address,
@@ -2986,20 +3004,40 @@ impl MarketplaceContract {
         caller.require_auth();
 
         let admin = Self::get_admin(env.clone())?;
-        if caller != admin && caller != merchant {
+        if caller != admin {
             return Err(MarketplaceError::Unauthorized);
         }
         if stake < 0 {
             return Err(MarketplaceError::InvalidParam);
         }
 
-        let key = DataKey::GovernanceStake(merchant);
+        let key = DataKey::GovernanceStake(merchant.clone());
+        
+        // Get previous stake for event
+        let previous_stake: i128 = env
+            .storage()
+            .persistent()
+            .get(&key)
+            .unwrap_or(0);
+        
         env.storage().persistent().set(&key, &stake);
         env.storage().persistent().extend_ttl(
             &key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
+        
+        // Emit event
+        let event = GovernanceStakeUpdatedEvent {
+            merchant: merchant.clone(),
+            previous_stake,
+            new_stake: stake,
+        };
+        env.events().publish(
+            (symbol_short!("market"), symbol_short!("stake_set"), merchant),
+            event,
+        );
+        
         Ok(())
     }
 
@@ -3149,8 +3187,17 @@ impl MarketplaceContract {
         merchant: Address,
         order_id: u64,
         settlement_amount: i128,
+        token: Address,
     ) -> Result<i128, MarketplaceError> {
+        merchant.require_auth();
         if settlement_amount <= 0 {
+            return Err(MarketplaceError::InvalidParam);
+        }
+        if env
+            .storage()
+            .persistent()
+            .has(&DataKey::LiquidationReserve(order_id))
+        {
             return Err(MarketplaceError::InvalidParam);
         }
         if settlement_amount < HIGH_VALUE_THRESHOLD {
@@ -3167,6 +3214,7 @@ impl MarketplaceContract {
         let reserve = LiquidationReserve {
             merchant: merchant.clone(),
             order_id,
+            token: token.clone(),
             reserve_amount,
             unlock_ledger,
         };
@@ -3177,6 +3225,13 @@ impl MarketplaceContract {
             &DataKey::LiquidationReserve(order_id),
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
+        );
+
+        let token_client = soroban_sdk::token::Client::new(&env, &token);
+        token_client.transfer(
+            &merchant,
+            &env.current_contract_address(),
+            &reserve_amount,
         );
 
         env.events().publish(
@@ -3210,6 +3265,9 @@ impl MarketplaceContract {
             .ok_or(MarketplaceError::ReserveNotFound)?;
         if reserve.merchant != merchant {
             return Err(MarketplaceError::Unauthorized);
+        }
+        if token != reserve.token {
+            return Err(MarketplaceError::InvalidParam);
         }
         if env.ledger().sequence() < reserve.unlock_ledger {
             return Err(MarketplaceError::ReserveLocked);
@@ -3251,6 +3309,9 @@ impl MarketplaceContract {
             .persistent()
             .get(&DataKey::LiquidationReserve(order_id))
             .ok_or(MarketplaceError::ReserveNotFound)?;
+        if token != reserve.token {
+            return Err(MarketplaceError::InvalidParam);
+        }
 
         env.storage()
             .persistent()
@@ -5732,20 +5793,43 @@ impl MarketplaceContract {
     /// fails if insufficient stock is available.
     ///
     /// # Arguments
+    /// * `caller` - Must be merchant owner, the authorized escrow, or admin
     /// * `merchant_id` - The merchant
     /// * `sku_id` - The SKU to decrement
-    /// * `quantity` - Amount to decrement
+    /// * `quantity` - Amount to decrement (must be > 0)
     ///
     /// # Returns
     /// * `Ok(remaining_stock)` - The stock remaining after decrement
+    /// * `Err(MarketplaceError::Unauthorized)` if caller is not authorized
     /// * `Err(MarketplaceError::SkuNotFound)` if SKU doesn't exist
     /// * `Err(MarketplaceError::InsufficientStock)` if not enough stock
     pub fn decrement_sku_stock(
         env: Env,
+        caller: Address,
         merchant_id: u64,
         sku_id: String,
         quantity: u64,
     ) -> Result<u64, MarketplaceError> {
+        caller.require_auth();
+
+        // Authorize: merchant owner, configured escrow, or admin
+        let merchant = Self::get_merchant(env.clone(), merchant_id)?;
+        let is_owner = merchant.owner.as_ref() == Some(&caller);
+        let is_escrow = catalog::get_authorized_escrow(env.clone())
+            .map(|e| e == caller)
+            .unwrap_or(false);
+        let is_admin = Self::get_admin(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_owner && !is_escrow && !is_admin {
+            return Err(MarketplaceError::Unauthorized);
+        }
+
+        // Reject zero-quantity operations
+        if quantity == 0 {
+            return Err(MarketplaceError::InvalidSku);
+        }
+
         let sku_key = DataKey::SkuInventory(merchant_id, sku_id.clone());
 
         let mut inventory: SkuInventory = env
@@ -5866,19 +5950,43 @@ impl MarketplaceContract {
     /// claiming it while the current order is being processed.
     ///
     /// # Arguments
+    /// * `caller` - Must be merchant owner, the authorized escrow, or admin
     /// * `merchant_id` - The merchant
     /// * `sku_id` - The SKU to reserve
-    /// * `quantity` - Amount to reserve
+    /// * `quantity` - Amount to reserve (must be > 0)
     ///
     /// # Returns
     /// * `Ok(())` on success
+    /// * `Err(MarketplaceError::Unauthorized)` if caller is not authorized
+    /// * `Err(MarketplaceError::InvalidSku)` if SKU is inactive or quantity is zero
     /// * `Err(MarketplaceError::InsufficientStock)` if not enough available
     pub fn reserve_sku_stock(
         env: Env,
+        caller: Address,
         merchant_id: u64,
         sku_id: String,
         quantity: u64,
     ) -> Result<(), MarketplaceError> {
+        caller.require_auth();
+
+        // Authorize: merchant owner, configured escrow, or admin
+        let merchant = Self::get_merchant(env.clone(), merchant_id)?;
+        let is_owner = merchant.owner.as_ref() == Some(&caller);
+        let is_escrow = catalog::get_authorized_escrow(env.clone())
+            .map(|e| e == caller)
+            .unwrap_or(false);
+        let is_admin = Self::get_admin(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_owner && !is_escrow && !is_admin {
+            return Err(MarketplaceError::Unauthorized);
+        }
+
+        // Reject zero-quantity operations
+        if quantity == 0 {
+            return Err(MarketplaceError::InvalidSku);
+        }
+
         let sku_key = DataKey::SkuInventory(merchant_id, sku_id.clone());
 
         let mut inventory: SkuInventory = env
@@ -5886,6 +5994,11 @@ impl MarketplaceContract {
             .persistent()
             .get(&sku_key)
             .ok_or(MarketplaceError::SkuNotFound)?;
+
+        // SKU must be active to accept new reservations
+        if !inventory.is_active {
+            return Err(MarketplaceError::InvalidSku);
+        }
 
         // Check sufficient available stock
         if inventory.available_stock < quantity {
@@ -5925,22 +6038,47 @@ impl MarketplaceContract {
 
     /// Release reserved SKU stock back to available.
     ///
-    /// Used when an order is cancelled or fails.
+    /// Used when an order is cancelled or fails. Requires that `reserved_stock`
+    /// is at least `quantity` to prevent stock minting via underflow.
     ///
     /// # Arguments
+    /// * `caller` - Must be merchant owner, the authorized escrow, or admin
     /// * `merchant_id` - The merchant
     /// * `sku_id` - The SKU to release
-    /// * `quantity` - Amount to release
+    /// * `quantity` - Amount to release (must be > 0 and ≤ reserved_stock)
     ///
     /// # Returns
     /// * `Ok(())` on success
-    /// * `Err` on lookup failures
+    /// * `Err(MarketplaceError::Unauthorized)` if caller is not authorized
+    /// * `Err(MarketplaceError::InvalidSku)` if quantity is zero
+    /// * `Err(MarketplaceError::InsufficientStock)` if reserved_stock < quantity
     pub fn release_sku_stock(
         env: Env,
+        caller: Address,
         merchant_id: u64,
         sku_id: String,
         quantity: u64,
     ) -> Result<(), MarketplaceError> {
+        caller.require_auth();
+
+        // Authorize: merchant owner, configured escrow, or admin
+        let merchant = Self::get_merchant(env.clone(), merchant_id)?;
+        let is_owner = merchant.owner.as_ref() == Some(&caller);
+        let is_escrow = catalog::get_authorized_escrow(env.clone())
+            .map(|e| e == caller)
+            .unwrap_or(false);
+        let is_admin = Self::get_admin(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_owner && !is_escrow && !is_admin {
+            return Err(MarketplaceError::Unauthorized);
+        }
+
+        // Reject zero-quantity operations
+        if quantity == 0 {
+            return Err(MarketplaceError::InvalidSku);
+        }
+
         let sku_key = DataKey::SkuInventory(merchant_id, sku_id.clone());
 
         let mut inventory: SkuInventory = env
@@ -5949,8 +6087,14 @@ impl MarketplaceContract {
             .get(&sku_key)
             .ok_or(MarketplaceError::SkuNotFound)?;
 
+        // Checked subtraction: reserved_stock must cover quantity to prevent
+        // stock minting when reserved_stock < quantity.
+        if inventory.reserved_stock < quantity {
+            return Err(MarketplaceError::InsufficientStock);
+        }
+
         // Move from reserved back to available
-        inventory.reserved_stock = inventory.reserved_stock.saturating_sub(quantity);
+        inventory.reserved_stock = inventory.reserved_stock - quantity;
         inventory.available_stock = inventory.available_stock.saturating_add(quantity);
         inventory.last_updated = env.ledger().timestamp();
 
@@ -5983,18 +6127,43 @@ impl MarketplaceContract {
     /// Confirm a reserved stock sale (moves from reserved to sold).
     ///
     /// # Arguments
+    /// * `caller` - Must be merchant owner, the authorized escrow, or admin
     /// * `merchant_id` - The merchant
     /// * `sku_id` - The SKU
-    /// * `quantity` - Amount to confirm as sold
+    /// * `quantity` - Amount to confirm as sold (must be > 0 and ≤ reserved_stock)
     ///
     /// # Returns
     /// * `Ok(())` on success
+    /// * `Err(MarketplaceError::Unauthorized)` if caller is not authorized
+    /// * `Err(MarketplaceError::InvalidSku)` if quantity is zero
+    /// * `Err(MarketplaceError::InsufficientStock)` if reserved_stock < quantity
     pub fn confirm_sku_sale(
         env: Env,
+        caller: Address,
         merchant_id: u64,
         sku_id: String,
         quantity: u64,
     ) -> Result<(), MarketplaceError> {
+        caller.require_auth();
+
+        // Authorize: merchant owner, configured escrow, or admin
+        let merchant = Self::get_merchant(env.clone(), merchant_id)?;
+        let is_owner = merchant.owner.as_ref() == Some(&caller);
+        let is_escrow = catalog::get_authorized_escrow(env.clone())
+            .map(|e| e == caller)
+            .unwrap_or(false);
+        let is_admin = Self::get_admin(env.clone())
+            .map(|a| a == caller)
+            .unwrap_or(false);
+        if !is_owner && !is_escrow && !is_admin {
+            return Err(MarketplaceError::Unauthorized);
+        }
+
+        // Reject zero-quantity operations
+        if quantity == 0 {
+            return Err(MarketplaceError::InvalidSku);
+        }
+
         let sku_key = DataKey::SkuInventory(merchant_id, sku_id.clone());
 
         let mut inventory: SkuInventory = env
@@ -6003,8 +6172,14 @@ impl MarketplaceContract {
             .get(&sku_key)
             .ok_or(MarketplaceError::SkuNotFound)?;
 
+        // Checked subtraction: reserved_stock must cover quantity so that
+        // total_sold cannot be inflated beyond what was actually reserved.
+        if inventory.reserved_stock < quantity {
+            return Err(MarketplaceError::InsufficientStock);
+        }
+
         // Decrement reserved stock and increment sold
-        inventory.reserved_stock = inventory.reserved_stock.saturating_sub(quantity);
+        inventory.reserved_stock = inventory.reserved_stock - quantity;
         inventory.total_sold = inventory.total_sold.saturating_add(quantity);
         inventory.last_updated = env.ledger().timestamp();
 
@@ -6014,6 +6189,23 @@ impl MarketplaceContract {
             &sku_key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
+        );
+
+        // Emit event — quantity is stored as u32 per the schema in issue #887;
+        // saturating cast is safe because a single call quantity is bounded by
+        // reserved_stock which is a u64, but the schema declares u32.
+        env.events().publish(
+            (
+                symbol_short!("mkplc"),
+                symbol_short!("sku_sold"),
+                merchant_id,
+            ),
+            SkuSaleConfirmedEvent {
+                merchant_id,
+                sku: sku_id,
+                quantity: quantity as u32,
+                total_sold: inventory.total_sold,
+            },
         );
 
         Ok(())
@@ -6259,20 +6451,37 @@ impl MarketplaceContract {
     /// Refresh the storage TTL of a listing (and its SKU record / merchant
     /// listing index when present) so it is not evicted (issue #477).
     /// Permissionless: intended for indexers and frontends.
+    ///
+    /// Supports both listings registered in bulk via
+    /// [`batch_register_listings`] (`DataKey::ListingRecord`) and individual
+    /// SKUs registered via [`register_sku`] (`DataKey::SkuRecord`).
     pub fn bump_listing_ttl(
         env: Env,
         merchant_id: u64,
         sku_id: Symbol,
     ) -> Result<ListingStorageMetadata, MarketplaceError> {
         catalog::bump_listing_ttl(&env, merchant_id, &sku_id);
-        let listing = catalog::get_listing(env.clone(), merchant_id, sku_id)?;
+        // Prefer the bulk-listing record; fall back to an individually
+        // registered SKU record (issue #555) when no listing entry exists.
+        let (price_stroops, stock) =
+            match catalog::get_listing(env.clone(), merchant_id, sku_id.clone()) {
+                Ok(listing) => (
+                    listing.price,
+                    u32::try_from(listing.available_stock).unwrap_or(u32::MAX),
+                ),
+                Err(MarketplaceError::SkuNotFound) => {
+                    let sku = catalog::get_sku_record(env.clone(), merchant_id, sku_id)?;
+                    (sku.price, sku.available_quantity)
+                }
+                Err(other) => return Err(other),
+            };
         let merchant = Self::get_merchant(env.clone(), merchant_id)?
             .owner
             .ok_or(MarketplaceError::MerchantNotFound)?;
         Ok(ListingStorageMetadata {
             merchant,
-            price_stroops: listing.price,
-            stock: u32::try_from(listing.available_stock).unwrap_or(u32::MAX),
+            price_stroops,
+            stock,
             last_bumped_ledger: env.ledger().sequence(),
         })
     }
@@ -7176,6 +7385,46 @@ mod listing_ttl_tests {
         });
         assert_eq!(ttl, LISTING_BUMP_LEDGERS);
     }
+
+    #[test]
+    fn bump_listing_ttl_supports_sku_records() {
+        let ctx = setup();
+        // Register an individual SKU via `register_sku`; this writes a
+        // `DataKey::SkuRecord` rather than a `DataKey::ListingRecord`.
+        let sku = Symbol::new(&ctx.env, "sku_only");
+        ctx.client.register_sku(
+            &ctx.owner,
+            &ctx.merchant_id,
+            &sku,
+            &250i128,
+            &Address::generate(&ctx.env),
+            &7u32,
+        );
+
+        advance(
+            &ctx.env,
+            LISTING_BUMP_LEDGERS - LISTING_THRESHOLD_LEDGERS + 1,
+        );
+        let meta = ctx.client.bump_listing_ttl(&ctx.merchant_id, &sku);
+        assert_eq!(meta.merchant, ctx.owner);
+        assert_eq!(meta.price_stroops, 250);
+        assert_eq!(meta.stock, 7);
+        assert_eq!(meta.last_bumped_ledger, ctx.env.ledger().sequence());
+
+        // The SKU record's TTL was refreshed by the call.
+        let ttl = ctx.env.as_contract(&ctx.id, || {
+            ctx.env
+                .storage()
+                .persistent()
+                .get_ttl(&DataKey::SkuRecord(ctx.merchant_id, sku.clone()))
+        });
+        assert_eq!(ttl, LISTING_BUMP_LEDGERS);
+
+        // Bulk-registered listings still resolve through the same entry point.
+        let listing_meta = ctx.client.bump_listing_ttl(&ctx.merchant_id, &ctx.sku);
+        assert_eq!(listing_meta.price_stroops, 1_000);
+        assert_eq!(listing_meta.stock, 5);
+    }
 }
 
 #[cfg(test)]
@@ -7475,7 +7724,7 @@ mod reputation_cross_contract_tests {
             &owner,
             &RegisterParams {
                 name: String::from_str(&env, "Cross-contract Merchant"),
-                description: String::from_str(&env, ""),
+                description: String::from_str(&env, "Cross-contract reputation merchant"),
                 category: Symbol::new(&env, "general"),
                 image_url: String::from_str(&env, ""),
                 metadata: None,
@@ -7568,5 +7817,78 @@ mod reputation_cross_contract_tests {
         client.withdraw_reserve_pool(&owner, &merchant_id, &10_000);
         let pool = client.get_merchant_reserve_pool(&merchant_id).unwrap();
         assert_eq!(pool.reserve_balance_stroops, 10_000);
+    }
+}
+
+#[cfg(test)]
+mod liquidation_reserve_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
+    use soroban_sdk::{token, Address, Env};
+
+    fn setup(env: &Env) -> (MarketplaceContractClient<'_>, Address, Address) {
+        env.mock_all_auths();
+        let admin = Address::generate(env);
+        let contract_id = env.register(MarketplaceContract, (admin.clone(),));
+        let client = MarketplaceContractClient::new(env, &contract_id);
+        let token_admin = Address::generate(env);
+        let token = env
+            .register_stellar_asset_contract_v2(token_admin)
+            .address();
+        (client, contract_id, token)
+    }
+
+    #[test]
+    fn lock_reserve_rejects_duplicate_order_id() {
+        let env = Env::default();
+        let (client, _contract_id, token) = setup(&env);
+        let merchant = Address::generate(&env);
+        let asset = token::StellarAssetClient::new(&env, &token);
+        asset.mint(&merchant, &HIGH_VALUE_THRESHOLD);
+        let order_id = 1u64;
+
+        assert!(client.lock_reserve(&merchant, &order_id, &HIGH_VALUE_THRESHOLD, &token) > 0);
+        assert_eq!(
+            client.try_lock_reserve(&merchant, &order_id, &HIGH_VALUE_THRESHOLD, &token),
+            Err(Ok(MarketplaceError::InvalidParam))
+        );
+    }
+
+    #[test]
+    fn lock_reserve_requires_merchant_auth() {
+        let env = Env::default();
+        let (client, _contract_id, token) = setup(&env);
+        let merchant = Address::generate(&env);
+        env.set_auths(&[]);
+
+        let result = client.try_lock_reserve(&merchant, &2u64, &HIGH_VALUE_THRESHOLD, &token);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn withdraw_reserve_rejects_token_mismatch() {
+        let env = Env::default();
+        let (client, _contract_id, token) = setup(&env);
+        let merchant = Address::generate(&env);
+        let asset = token::StellarAssetClient::new(&env, &token);
+        asset.mint(&merchant, &HIGH_VALUE_THRESHOLD);
+        let order_id = 3u64;
+        client.lock_reserve(&merchant, &order_id, &HIGH_VALUE_THRESHOLD, &token);
+
+        let other_admin = Address::generate(&env);
+        let other_token = env
+            .register_stellar_asset_contract_v2(other_admin)
+            .address();
+        env.ledger()
+            .set_sequence_number(env.ledger().sequence() + RESERVE_LOCK_LEDGERS);
+
+        assert_eq!(
+            client.try_withdraw_reserve(&merchant, &order_id, &other_token),
+            Err(Ok(MarketplaceError::InvalidParam))
+        );
+        assert_eq!(
+            client.withdraw_reserve(&merchant, &order_id, &token),
+            HIGH_VALUE_THRESHOLD * RESERVE_BPS as i128 / 10_000
+        );
     }
 }

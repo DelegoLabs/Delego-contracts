@@ -6,7 +6,17 @@
 //! fraudulent review is removed, and the reporter's bond is refunded plus a bounty.
 
 use crate::*;
-use soroban_sdk::{contracttype, symbol_short, Address, Env, Symbol, Vec};
+use soroban_sdk::{contracttype, symbol_short, token, Address, Env, Symbol, Vec};
+
+/// Storage key for the flag-bond token contract address.
+///
+/// Kept separate from [`DataKey`] because `DataKey` is at the Soroban
+/// contract-spec variant limit (see `ReviewAttestationKey`).
+#[contracttype]
+pub enum FlagBondKey {
+    /// Token contract used to escrow review-flag bonds and pay reporter rewards.
+    Token,
+}
 
 /// Minimum bond amount required to flag a review (10 USDC in stroops = 100_000_000).
 pub const MIN_FLAG_BOND: i128 = 100_000_000;
@@ -130,6 +140,29 @@ pub fn is_review_removed(env: Env, review_id: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Configures the token contract used for review-flag bond escrow and rewards.
+/// Admin-only.
+pub fn set_flag_bond_token(
+    env: Env,
+    admin: Address,
+    token: Address,
+) -> Result<(), ReputationError> {
+    admin.require_auth();
+    ReputationContract::require_caller_is_admin(&env, &admin)?;
+
+    env.storage().instance().set(&FlagBondKey::Token, &token);
+    env.storage()
+        .instance()
+        .extend_ttl(PERSISTENT_BUMP_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+
+    Ok(())
+}
+
+/// Returns the configured review-flag bond token address, if any.
+pub fn get_flag_bond_token(env: Env) -> Option<Address> {
+    env.storage().instance().get(&FlagBondKey::Token)
+}
+
 /// Deposits a flag on a review with collateral bond.
 pub fn flag_review(
     env: Env,
@@ -152,6 +185,14 @@ pub fn flag_review(
     if env.storage().persistent().has(&active_key) {
         return Err(ReputationError::AlreadyFlagged);
     }
+
+    // Escrow the collateral bond tokens into this contract before persisting state.
+    let bond_token = get_flag_bond_token(env.clone()).ok_or(ReputationError::NotInitialized)?;
+    token::Client::new(&env, &bond_token).transfer(
+        &reporter,
+        &env.current_contract_address(),
+        &bond_amount,
+    );
 
     // Allocate new flag_id
     let counter_key = DataKey::ReviewFlagCounter;
@@ -238,25 +279,36 @@ pub fn resolve_review_flag(
         return Err(ReputationError::FlagAlreadyResolved);
     }
 
-    // Clear active reporter tracker
-    let active_key = DataKey::ReporterActiveReviewFlag(flag.reporter.clone(), flag.review_id);
-    env.storage().persistent().remove(&active_key);
-
     let (bounty_amount, slashed_amount) = if upheld {
-        flag.status = ReviewFlagStatus::Upheld;
-        let bounty = (flag.bond_amount * FLAG_BOUNTY_BPS) / (BPS_SCALE as i128);
-        flag.bounty_amount = bounty;
-
-        // Upheld flags remove fraudulent review
-        remove_fraudulent_review(&env, flag.review_id);
-
-        // Reward reporter: refund bond + bounty
+        let bounty = flag
+            .bond_amount
+            .checked_mul(FLAG_BOUNTY_BPS)
+            .ok_or(ReputationError::InvalidParam)?
+            / BPS_SCALE;
+        let total_payout = flag
+            .bond_amount
+            .checked_add(bounty)
+            .ok_or(ReputationError::InvalidParam)?;
         let reward_key = DataKey::ReporterRewardBalance(flag.reporter.clone());
         let prior_reward: i128 = env.storage().persistent().get(&reward_key).unwrap_or(0);
-        let total_payout = flag.bond_amount.saturating_add(bounty);
+        let new_reward_balance = prior_reward
+            .checked_add(total_payout)
+            .ok_or(ReputationError::InvalidParam)?;
+
+        // Clear active reporter tracker now that checks passed
+        let active_key = DataKey::ReporterActiveReviewFlag(flag.reporter.clone(), flag.review_id);
+        env.storage().persistent().remove(&active_key);
+
+        flag.status = ReviewFlagStatus::Upheld;
+        flag.bounty_amount = bounty;
+
+        // Upheld flags remove fraudulent review and recompute merchant score
+        remove_fraudulent_review(&env, flag.review_id)?;
+
+        // Reward reporter: credit refunded bond + bounty for withdrawal via claim_reporter_reward
         env.storage()
             .persistent()
-            .set(&reward_key, &prior_reward.saturating_add(total_payout));
+            .set(&reward_key, &new_reward_balance);
         env.storage().persistent().extend_ttl(
             &reward_key,
             PERSISTENT_BUMP_THRESHOLD,
@@ -265,9 +317,13 @@ pub fn resolve_review_flag(
 
         (bounty, 0i128)
     } else {
+        // Clear active reporter tracker
+        let active_key = DataKey::ReporterActiveReviewFlag(flag.reporter.clone(), flag.review_id);
+        env.storage().persistent().remove(&active_key);
+
         flag.status = ReviewFlagStatus::Frivolous;
 
-        // Frivolous report: slash bond (forfeiture)
+        // Frivolous report: slash bond (forfeiture retained in contract)
         let slashed_key = DataKey::TotalSlashedReviewBonds;
         let total_slashed: i128 = env.storage().instance().get(&slashed_key).unwrap_or(0);
         env.storage().instance().set(
@@ -283,6 +339,11 @@ pub fn resolve_review_flag(
     flag.arbiter = Some(arbiter.clone());
 
     env.storage().persistent().set(&flag_key, &flag);
+    env.storage().persistent().extend_ttl(
+        &flag_key,
+        PERSISTENT_BUMP_THRESHOLD,
+        PERSISTENT_BUMP_AMOUNT,
+    );
 
     // Emit ReviewFlagResolved event
     env.events().publish(
@@ -306,8 +367,9 @@ pub fn resolve_review_flag(
     Ok(true)
 }
 
-/// Removes a fraudulent review upon an upheld flag ruling.
-fn remove_fraudulent_review(env: &Env, review_id: u64) {
+/// Removes a fraudulent review upon an upheld flag ruling and recomputes the
+/// affected merchant's reputation score.
+fn remove_fraudulent_review(env: &Env, review_id: u64) -> Result<(), ReputationError> {
     // 1. Mark as removed tombstone
     let tombstone_key = DataKey::RemovedReview(review_id);
     env.storage().persistent().set(&tombstone_key, &true);
@@ -317,6 +379,8 @@ fn remove_fraudulent_review(env: &Env, review_id: u64) {
         PERSISTENT_BUMP_AMOUNT,
     );
 
+    let mut affected_merchant: Option<Address> = None;
+
     // 2. Remove ReviewCommitment and unlink from MerchantReviewCommitments
     let commitment_key = DataKey::ReviewCommitment(review_id);
     if let Some(commitment) = env
@@ -324,6 +388,7 @@ fn remove_fraudulent_review(env: &Env, review_id: u64) {
         .persistent()
         .get::<_, ReviewCommitment>(&commitment_key)
     {
+        affected_merchant = Some(commitment.merchant.clone());
         let merchant_key = DataKey::MerchantReviewCommitments(commitment.merchant.clone());
         if let Some(review_ids) = env.storage().persistent().get::<_, Vec<u64>>(&merchant_key) {
             let mut filtered = Vec::new(env);
@@ -349,6 +414,9 @@ fn remove_fraudulent_review(env: &Env, review_id: u64) {
         .persistent()
         .get::<_, TransactionRecord>(&record_key)
     {
+        if affected_merchant.is_none() {
+            affected_merchant = Some(record.entity.clone());
+        }
         record.rating = None;
         env.storage().persistent().set(&record_key, &record);
         env.storage().persistent().extend_ttl(
@@ -357,6 +425,42 @@ fn remove_fraudulent_review(env: &Env, review_id: u64) {
             PERSISTENT_BUMP_AMOUNT,
         );
     }
+
+    // 4. Recompute the merchant's reputation score immediately
+    if let Some(merchant) = affected_merchant {
+        ReputationContract::recompute_score(env, &merchant)?;
+    }
+
+    Ok(())
+}
+
+/// Withdraws the caller's accumulated reporter rewards (refunded bonds + bounties).
+/// Follows Checks-Effects-Interactions (CEI) ordering.
+pub fn claim_reporter_reward(env: Env, reporter: Address) -> Result<i128, ReputationError> {
+    reporter.require_auth();
+
+    let reward_key = DataKey::ReporterRewardBalance(reporter.clone());
+    let amount: i128 = env.storage().persistent().get(&reward_key).unwrap_or(0);
+    if amount <= 0 {
+        return Err(ReputationError::InvalidParam);
+    }
+
+    let bond_token = get_flag_bond_token(env.clone()).ok_or(ReputationError::NotInitialized)?;
+
+    // Effects before interaction (CEI): clear balance before transferring tokens.
+    env.storage().persistent().remove(&reward_key);
+
+    // Interaction: transfer escrowed reward tokens to the reporter.
+    token::Client::new(&env, &bond_token).transfer(
+        &env.current_contract_address(),
+        &reporter,
+        &amount,
+    );
+
+    env.events()
+        .publish((symbol_short!("reput"), symbol_short!("rwd_clm")), (reporter, amount));
+
+    Ok(amount)
 }
 
 /// Retrieves a review flag by flag_id.

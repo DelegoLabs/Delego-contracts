@@ -339,7 +339,7 @@ pub fn split_partial_refund_yield(
 
 #[contracttype]
 #[derive(Clone)]
-enum CheckpointKey {
+pub(crate) enum CheckpointKey {
     Pool(Address),
     Position(Address, u64),
 }
@@ -350,18 +350,26 @@ fn bump(env: &Env, key: &CheckpointKey) {
 
 /// Stored state of `pool`, or a fresh pool opened at the current ledger.
 pub fn pool_state(env: &Env, pool: &Address) -> YieldPoolState {
-    env.storage()
-        .persistent()
-        .get(&CheckpointKey::Pool(pool.clone()))
-        .unwrap_or_else(|| YieldPoolState::new(env.ledger().sequence()))
+    let key = CheckpointKey::Pool(pool.clone());
+    match env.storage().persistent().get(&key) {
+        Some(state) => {
+            bump(env, &key);
+            state
+        }
+        None => YieldPoolState::new(env.ledger().sequence()),
+    }
 }
 
 /// Stored position of `escrow_id` in `pool`, or an empty one.
 pub fn position(env: &Env, pool: &Address, escrow_id: u64) -> YieldPosition {
-    env.storage()
-        .persistent()
-        .get(&CheckpointKey::Position(pool.clone(), escrow_id))
-        .unwrap_or_else(|| YieldPosition::new(pool_state(env, pool).checkpoint))
+    let key = CheckpointKey::Position(pool.clone(), escrow_id);
+    match env.storage().persistent().get(&key) {
+        Some(position) => {
+            bump(env, &key);
+            position
+        }
+        None => YieldPosition::new(pool_state(env, pool).checkpoint),
+    }
 }
 
 /// Position of `escrow_id` with yield accrued up to the pool's current

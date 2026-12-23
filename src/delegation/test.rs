@@ -148,3 +148,164 @@ fn execute_spend_rejects_forged_signature() {
     let idx = state.find_allowance_idx(&asset).unwrap();
     assert_eq!(state.allowances.get(idx).unwrap().spent_stroops, 0);
 }
+
+#[test]
+fn execute_spend_rejects_when_delegation_paused() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationContract, ());
+    let client = DelegationContractClient::new(&env, &contract_id);
+
+    let delegation_id = Symbol::new(&env, "deleg");
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let asset = Address::generate(&env);
+    
+    client.create_delegation(&delegation_id, &owner, &agent);
+    client.grant_asset_allowance(&delegation_id, &asset, &1_000);
+    
+    // Pause the delegation
+    client.pause_delegation(&delegation_id);
+    
+    let auth = authorization(&env, &agent, &asset);
+    
+    // Should reject because delegation is paused
+    assert_eq!(
+        client.try_execute_spend(&delegation_id, &auth),
+        Err(Ok(PermissionError::DelegationPaused))
+    );
+    
+    // Nonce should not be consumed
+    assert_eq!(client.get_delegation_state(&delegation_id).nonce, 0);
+}
+
+#[test]
+fn execute_spend_rejects_wrong_agent() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationContract, ());
+    let client = DelegationContractClient::new(&env, &contract_id);
+
+    let delegation_id = Symbol::new(&env, "deleg");
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let wrong_agent = Address::generate(&env);
+    let asset = Address::generate(&env);
+    
+    client.create_delegation(&delegation_id, &owner, &agent);
+    client.grant_asset_allowance(&delegation_id, &asset, &1_000);
+    
+    // Authorization from wrong agent
+    let auth = authorization(&env, &wrong_agent, &asset);
+    
+    assert_eq!(
+        client.try_execute_spend(&delegation_id, &auth),
+        Err(Ok(PermissionError::PermissionDenied))
+    );
+    
+    // Nonce should not be consumed
+    assert_eq!(client.get_delegation_state(&delegation_id).nonce, 0);
+}
+
+#[test]
+fn execute_spend_rejects_when_account_frozen() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationContract, ());
+    let client = DelegationContractClient::new(&env, &contract_id);
+
+    let delegation_id = Symbol::new(&env, "deleg");
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let asset = Address::generate(&env);
+    
+    client.create_delegation(&delegation_id, &owner, &agent);
+    client.grant_asset_allowance(&delegation_id, &asset, &1_000);
+    
+    // Trigger emergency killswitch to freeze the account
+    client.trigger_emergency_killswitch(&owner);
+    
+    let auth = authorization(&env, &agent, &asset);
+    
+    // Should reject because account is frozen
+    assert_eq!(
+        client.try_execute_spend(&delegation_id, &auth),
+        Err(Ok(PermissionError::AccountFrozen))
+    );
+    
+    // State should show frozen and paused
+    let state = client.get_delegation_state(&delegation_id);
+    assert!(state.is_paused);
+    assert_eq!(state.nonce, 0);
+}
+
+#[test]
+fn execute_spend_rejects_exceeds_allowance() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationContract, ());
+    let client = DelegationContractClient::new(&env, &contract_id);
+
+    let delegation_id = Symbol::new(&env, "deleg");
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let asset = Address::generate(&env);
+    
+    client.create_delegation(&delegation_id, &owner, &agent);
+    client.grant_asset_allowance(&delegation_id, &asset, &100);
+    
+    // Try to spend more than the allowance
+    let mut auth = authorization(&env, &agent, &asset);
+    auth.amount = 150;
+    
+    assert_eq!(
+        client.try_execute_spend(&delegation_id, &auth),
+        Err(Ok(PermissionError::ExceedsAllowance))
+    );
+    
+    // Nonce should not be consumed on failure
+    assert_eq!(client.get_delegation_state(&delegation_id).nonce, 0);
+    
+    // Verify that no spending was recorded
+    let state = client.get_delegation_state(&delegation_id);
+    let idx = state.find_allowance_idx(&asset).unwrap();
+    assert_eq!(state.allowances.get(idx).unwrap().spent_stroops, 0);
+}
+
+#[test]
+fn execute_spend_rejects_epoch_mismatch() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationContract, ());
+    let client = DelegationContractClient::new(&env, &contract_id);
+
+    let delegation_id = Symbol::new(&env, "deleg");
+    let owner = Address::generate(&env);
+    let agent = Address::generate(&env);
+    let asset = Address::generate(&env);
+    
+    client.create_delegation(&delegation_id, &owner, &agent);
+    client.grant_asset_allowance(&delegation_id, &asset, &1_000);
+    
+    // Authorization with wrong epoch (current is 0, but auth claims epoch 5)
+    let mut auth = authorization(&env, &agent, &asset);
+    auth.epoch = 5;
+    
+    assert_eq!(
+        client.try_execute_spend(&delegation_id, &auth),
+        Err(Ok(PermissionError::InvalidEpoch))
+    );
+    
+    // Nonce should not be consumed
+    assert_eq!(client.get_delegation_state(&delegation_id).nonce, 0);
+    
+    // Pause and resume to increment epoch
+    client.pause_delegation(&delegation_id);
+    client.resume_delegation(&delegation_id);
+    
+    // Now epoch is 2, but auth still claims epoch 5
+    assert_eq!(
+        client.try_execute_spend(&delegation_id, &auth),
+        Err(Ok(PermissionError::InvalidEpoch))
+    );
+}

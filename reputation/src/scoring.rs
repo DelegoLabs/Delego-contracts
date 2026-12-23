@@ -123,13 +123,13 @@ pub struct FeedbackReview {
 /// Each review's rating is weighted by [`compute_decayed_weight`].
 /// Returns 0 if the review list is empty or total weight is 0.
 pub fn aggregate_decayed_score(reviews: &[FeedbackReview], current_timestamp: u64) -> u32 {
-    let mut weighted_sum: u64 = 0;
-    let mut total_weight: u64 = 0;
+    let mut weighted_sum: u128 = 0;
+    let mut total_weight: u128 = 0;
 
     for review in reviews {
-        let weight = compute_decayed_weight(review.timestamp, current_timestamp) as u64;
-        weighted_sum += (review.rating as u64) * weight;
-        total_weight += weight;
+        let weight = compute_decayed_weight(review.timestamp, current_timestamp) as u128;
+        weighted_sum = weighted_sum.saturating_add((review.rating as u128).saturating_mul(weight));
+        total_weight = total_weight.saturating_add(weight);
     }
 
     if total_weight == 0 {
@@ -149,13 +149,13 @@ pub fn calculate_decayed_merchant_score<I>(
 where
     I: IntoIterator<Item = (u32, u64)>,
 {
-    let mut weighted_sum: u64 = 0;
-    let mut total_weight: u64 = 0;
+    let mut weighted_sum: u128 = 0;
+    let mut total_weight: u128 = 0;
 
     for (rating, review_timestamp) in ratings_with_timestamps {
-        let weight = compute_decayed_weight(review_timestamp, current_timestamp) as u64;
-        weighted_sum += (rating as u64) * weight;
-        total_weight += weight;
+        let weight = compute_decayed_weight(review_timestamp, current_timestamp) as u128;
+        weighted_sum = weighted_sum.saturating_add((rating as u128).saturating_mul(weight));
+        total_weight = total_weight.saturating_add(weight);
     }
 
     if total_weight == 0 {
@@ -337,5 +337,20 @@ mod tests {
 
         // Both have weight 100, aggregate is exact average (4500)
         assert_eq!(aggregate_decayed_score(&reviews, now), 4500);
+    }
+
+    #[test]
+    fn test_decay_aggregations_do_not_panic_on_large_ratings() {
+        let now = 2_000_000_000u64;
+        let reviews: Vec<FeedbackReview> = (0..10_000)
+            .map(|i| FeedbackReview {
+                rating: u32::MAX,
+                timestamp: now - (i % 5) as u64 * HALF_LIFE,
+            })
+            .collect();
+        assert_eq!(aggregate_decayed_score(&reviews, now), u32::MAX);
+
+        let ratings = reviews.iter().map(|r| (r.rating, r.timestamp));
+        assert_eq!(calculate_decayed_merchant_score(ratings, now), u32::MAX);
     }
 }

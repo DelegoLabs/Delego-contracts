@@ -481,12 +481,14 @@ pub fn set_authorized_escrow(
         return Err(MarketplaceError::Unauthorized);
     }
     match escrow {
-        Some(addr) => env
+        Some(ref addr) => env
             .storage()
             .instance()
-            .set(&DataKey::AuthorizedEscrow, &addr),
+            .set(&DataKey::AuthorizedEscrow, addr),
         None => env.storage().instance().remove(&DataKey::AuthorizedEscrow),
     }
+    env.events()
+        .publish((symbol_short!("mkt"), symbol_short!("auth_esc")), escrow);
     Ok(())
 }
 
@@ -513,10 +515,18 @@ pub fn get_sku_record(
 
 /// Return the list of all SKU IDs registered for `merchant_id`.
 pub fn get_merchant_catalog(env: Env, merchant_id: u64) -> soroban_sdk::Vec<Symbol> {
-    env.storage()
-        .persistent()
-        .get(&DataKey::MerchantCatalogSkuList(merchant_id))
-        .unwrap_or_else(|| soroban_sdk::Vec::new(&env))
+    let key = DataKey::MerchantCatalogSkuList(merchant_id);
+    match env.storage().persistent().get(&key) {
+        Some(list) => {
+            env.storage().persistent().extend_ttl(
+                &key,
+                PERSISTENT_BUMP_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
+            list
+        }
+        None => soroban_sdk::Vec::new(&env),
+    }
 }
 
 /// Return the [`ListingRecord`] for `(merchant_id, sku_id)`, or
@@ -1137,11 +1147,53 @@ mod tests {
         let escrow = Address::generate(&ctx.env);
         ctx.client
             .set_authorized_escrow(&ctx.admin, &Some(escrow.clone()));
+        {
+            use soroban_sdk::{testutils::Events, IntoVal};
+            let events = ctx.env.events().all();
+            let (cid, topics, data) = events.last().unwrap();
+            assert_eq!(cid, ctx.contract_id);
+            assert_eq!(
+                topics,
+                (symbol_short!("mkt"), symbol_short!("auth_esc")).into_val(&ctx.env)
+            );
+            let emitted: Option<Address> = soroban_sdk::FromVal::from_val(&ctx.env, &data);
+            assert_eq!(emitted, Some(escrow.clone()));
+        }
         assert_eq!(ctx.client.get_authorized_escrow(), Some(escrow));
 
         // Clear it.
         ctx.client.set_authorized_escrow(&ctx.admin, &None);
         assert_eq!(ctx.client.get_authorized_escrow(), None);
+    }
+
+    #[test]
+    fn get_merchant_catalog_extends_sku_list_ttl() {
+        use soroban_sdk::testutils::{storage::Persistent as _, Ledger};
+        let ctx = setup();
+        // `get_merchant_catalog` reads the index written by `register_sku`
+        // (DataKey::MerchantCatalogSkuList), so seed the catalog that way.
+        ctx.client.register_sku(
+            &ctx.owner,
+            &ctx.merchant_id,
+            &symbol_short!("ttl"),
+            &100i128,
+            &ctx.token,
+            &5u32,
+        );
+        let key = DataKey::MerchantCatalogSkuList(ctx.merchant_id);
+        let seq = ctx.env.ledger().sequence();
+        ctx.env
+            .ledger()
+            .set_sequence_number(seq + PERSISTENT_BUMP_AMOUNT - PERSISTENT_BUMP_THRESHOLD + 1);
+        let before = ctx
+            .env
+            .as_contract(&ctx.contract_id, || ctx.env.storage().persistent().get_ttl(&key));
+        assert!(before < PERSISTENT_BUMP_THRESHOLD);
+        assert_eq!(ctx.client.get_merchant_catalog(&ctx.merchant_id).len(), 1);
+        let after = ctx
+            .env
+            .as_contract(&ctx.contract_id, || ctx.env.storage().persistent().get_ttl(&key));
+        assert!(after > before);
     }
 
     #[test]

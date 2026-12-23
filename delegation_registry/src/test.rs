@@ -751,6 +751,61 @@ fn test_sweep_expired_batch_tolerates_missing_auxiliary_keys() {
 }
 
 #[test]
+fn test_sweep_expired_batch_removes_merchant_spent_entries() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    env.ledger().set_sequence_number(100);
+    let label = Symbol::new(&env, "Merchant_Spent_Cleanup");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100);
+    
+    // Configure merchant filter with multiple merchants
+    let mut allowed_merchants = Vec::new(&env);
+    let merchant1 = Address::generate(&env);
+    let merchant2 = Address::generate(&env);
+    let merchant3 = Address::generate(&env);
+    allowed_merchants.push_back(merchant1.clone());
+    allowed_merchants.push_back(merchant2.clone());
+    allowed_merchants.push_back(merchant3.clone());
+    
+    client.set_merchant_filter(
+        &id,
+        &DelegationMerchantFilter {
+            allowed_merchants: allowed_merchants.clone(),
+            is_strict_whitelist: true,
+            max_per_merchant_stroops: 5_000,
+        },
+    );
+    
+    // Record spends with each merchant
+    client.authorize_merchant_checkout(&id, &agent_id, &merchant1, &300);
+    client.authorize_merchant_checkout(&id, &agent_id, &merchant2, &400);
+    client.authorize_merchant_checkout(&id, &agent_id, &merchant3, &500);
+    
+    // Verify the merchant spent entries exist before sweep
+    assert_eq!(client.get_merchant_spent(&id, &merchant1), 300);
+    assert_eq!(client.get_merchant_spent(&id, &merchant2), 400);
+    assert_eq!(client.get_merchant_spent(&id, &merchant3), 500);
+    
+    env.ledger().set_sequence_number(300);
+    
+    // Sweep the delegation
+    let mut ids = Vec::new(&env);
+    ids.push_back(id);
+    let swept = client.sweep_expired(&ids);
+    assert_eq!(swept.len(), 1);
+    assert_eq!(swept.get(0).unwrap(), id);
+    
+    // Verify all merchant spent entries are removed (keys no longer exist)
+    assert_eq!(client.get_merchant_spent(&id, &merchant1), 0);
+    assert_eq!(client.get_merchant_spent(&id, &merchant2), 0);
+    assert_eq!(client.get_merchant_spent(&id, &merchant3), 0);
+    
+    // Verify the merchant filter itself is also removed
+    assert_eq!(client.get_merchant_filter(&id), None);
+}
+
+#[test]
 fn test_get_expired_delegations_returns_correct_list() {
     let (env, client, _, owner, agent_id, permissions_contract) = setup();
     env.mock_all_auths();
@@ -1942,6 +1997,63 @@ fn test_admin_transfer_emits_propose_and_transfer_events() {
 }
 
 #[test]
+fn test_get_proposed_admin_returns_pending_proposal() {
+    let (env, client, _, _, _, _) = setup();
+    env.mock_all_auths();
+
+    assert_eq!(client.get_proposed_admin(), None);
+    let successor = Address::generate(&env);
+    client.propose_admin(&successor);
+    assert_eq!(client.get_proposed_admin(), Some(successor));
+}
+
+#[test]
+fn test_cancel_admin_proposal_clears_pending_proposal() {
+    let (env, client, _, _, _, _) = setup();
+    env.mock_all_auths();
+
+    let successor = Address::generate(&env);
+    client.propose_admin(&successor);
+    assert!(client.cancel_admin_proposal());
+    assert_eq!(client.get_proposed_admin(), None);
+    assert_eq!(
+        client.try_accept_admin(),
+        Err(Ok(DelegationError::NoPendingAdmin))
+    );
+
+    let events = env.events().all();
+    assert!(events.iter().any(|(_, topics, _)| {
+        let t: soroban_sdk::Vec<soroban_sdk::Val> = topics;
+        t.len() >= 2
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).ok()
+                == Some(symbol_short!("adm_cncl"))
+    }));
+}
+
+#[test]
+fn test_cancel_admin_proposal_without_proposal_returns_error() {
+    let (env, client, _, _, _, _) = setup();
+    env.mock_all_auths();
+
+    assert_eq!(
+        client.try_cancel_admin_proposal(),
+        Err(Ok(DelegationError::NoPendingAdmin))
+    );
+}
+
+#[test]
+fn test_propose_admin_rejects_current_admin() {
+    let (env, client, admin, _, _, _) = setup();
+    env.mock_all_auths();
+
+    assert_eq!(
+        client.try_propose_admin(&admin),
+        Err(Ok(DelegationError::InvalidParam))
+    );
+    assert_eq!(client.get_proposed_admin(), None);
+}
+
+#[test]
 fn test_create_delegation_zero_ttl_rejected() {
     let (env, client, _, owner, agent_id, permissions_contract) = setup();
     env.mock_all_auths();
@@ -2766,6 +2878,187 @@ fn test_get_delegations_by_agent_bumps_ttl() {
     assert!(refreshed_ttl > 17_280);
 }
 
+// ============================================================================
+// Issue #871: renew_delegation, remove_spend_rate_limit, remove_merchant_filter
+// ============================================================================
+
+#[test]
+fn test_renew_delegation_active_and_paused() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Renew_Active");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &500);
+    let initial = client.get_delegation(&id);
+    assert_eq!(initial.expires_at_ledger, 500);
+    assert_eq!(initial.version, 1);
+
+    let new_expiry = client.renew_delegation(&id, &250);
+    assert_eq!(new_expiry, 750);
+    let renewed = client.get_delegation(&id);
+    assert_eq!(renewed.expires_at_ledger, 750);
+    assert_eq!(renewed.version, 2);
+
+    // Also works when paused
+    client.pause_delegation(&id);
+    let new_expiry_paused = client.renew_delegation(&id, &100);
+    assert_eq!(new_expiry_paused, 850);
+    let renewed_paused = client.get_delegation(&id);
+    assert_eq!(renewed_paused.status, DelegationStatus::Paused);
+    assert_eq!(renewed_paused.expires_at_ledger, 850);
+    assert_eq!(renewed_paused.version, 4);
+}
+
+#[test]
+fn test_renew_delegation_validation_and_overflow() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Renew_Overflow");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &500);
+
+    // Zero TTL rejected
+    assert_eq!(
+        client.try_renew_delegation(&id, &0),
+        Err(Ok(DelegationError::InvalidTtl))
+    );
+
+    // Overflow rejected
+    assert_eq!(
+        client.try_renew_delegation(&id, &u32::MAX),
+        Err(Ok(DelegationError::ArithmeticOverflow))
+    );
+
+    // Revoked delegation cannot be renewed
+    let rev_label = Symbol::new(&env, "Renew_Revoked");
+    let rev_id =
+        client.create_delegation(&owner, &agent_id, &permissions_contract, &rev_label, &500);
+    client.revoke_delegation(&rev_id);
+    assert_eq!(
+        client.try_renew_delegation(&rev_id, &100),
+        Err(Ok(DelegationError::NotActive))
+    );
+
+    // Expired delegation cannot be renewed
+    env.ledger().set_sequence_number(600);
+    assert_eq!(
+        client.try_renew_delegation(&id, &100),
+        Err(Ok(DelegationError::Expired))
+    );
+}
+
+#[test]
+fn test_remove_spend_rate_limit_and_merchant_filter() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Clear_Cfg");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    // Set and remove spend rate limit
+    client.set_spend_rate_limit(&id, &100, &500_000);
+    assert!(client.get_spend_rate_limit(&id).is_some());
+    client.remove_spend_rate_limit(&id);
+    assert!(client.get_spend_rate_limit(&id).is_none());
+
+    // Set merchant filter, record spend, then remove filter and verify MerchantSpent cleared
+    let merchant = Address::generate(&env);
+    let mut allowed = soroban_sdk::Vec::new(&env);
+    allowed.push_back(merchant.clone());
+    let filter = DelegationMerchantFilter {
+        allowed_merchants: allowed,
+        is_strict_whitelist: true,
+        max_per_merchant_stroops: 1_000_000,
+    };
+    client.set_merchant_filter(&id, &filter);
+    client.authorize_merchant_checkout(&id, &agent_id, &merchant, &200_000);
+    assert_eq!(client.get_merchant_spent(&id, &merchant), 200_000);
+
+    client.remove_merchant_filter(&id);
+    assert!(client.get_merchant_filter(&id).is_none());
+    assert_eq!(client.get_merchant_spent(&id, &merchant), 0);
+}
+
+// ============================================================================
+// Issue #872: AgentDelegations paged index and V2 label collision guard
+// ============================================================================
+
+#[test]
+fn test_get_delegations_by_agent_paged_and_sweep() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let d1 = client.create_delegation(
+        &owner,
+        &agent_id,
+        &permissions_contract,
+        &Symbol::new(&env, "Ag1"),
+        &100,
+    );
+    let d2 = client.create_delegation(
+        &owner,
+        &agent_id,
+        &permissions_contract,
+        &Symbol::new(&env, "Ag2"),
+        &500,
+    );
+    let d3 = client.create_delegation(
+        &owner,
+        &agent_id,
+        &permissions_contract,
+        &Symbol::new(&env, "Ag3"),
+        &500,
+    );
+
+    let page1 = client.get_delegations_by_agent_paged(&agent_id, &0, &2);
+    assert_eq!(page1.total, 3);
+    assert_eq!(page1.items.len(), 2);
+    assert_eq!(page1.items.get(0).unwrap().id, d1);
+    assert_eq!(page1.items.get(1).unwrap().id, d2);
+    assert_eq!(page1.next_offset, Some(2));
+
+    let page2 = client.get_delegations_by_agent_paged(&agent_id, &2, &2);
+    assert_eq!(page2.total, 3);
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items.get(0).unwrap().id, d3);
+    assert_eq!(page2.next_offset, None);
+
+    // Sweeping d1 removes it from AgentDelegations index
+    env.ledger().set_sequence_number(200);
+    let mut to_sweep = soroban_sdk::Vec::new(&env);
+    to_sweep.push_back(d1);
+    client.sweep_expired(&to_sweep);
+
+    let after_sweep = client.get_delegations_by_agent_paged(&agent_id, &0, &10);
+    assert_eq!(after_sweep.total, 2);
+    assert_eq!(after_sweep.items.get(0).unwrap().id, d2);
+    assert_eq!(after_sweep.items.get(1).unwrap().id, d3);
+}
+
+#[test]
+fn test_write_delegation_v2_prevents_older_clobbering_newer() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let shared_label = Symbol::new(&env, "SharedLabel");
+    let old_id =
+        client.create_delegation(&owner, &agent_id, &permissions_contract, &shared_label, &500);
+    let new_id =
+        client.create_delegation(&owner, &agent_id, &permissions_contract, &shared_label, &800);
+
+    // V2 index points to the newer delegation
+    let indexed = client.get_delegation_by_owner_label(&owner, &shared_label);
+    assert_eq!(indexed.id, new_id);
+
+    // Mutating the older delegation (pause + revoke) must not clobber the newer V2 entry
+    client.pause_delegation(&old_id);
+    client.revoke_delegation(&old_id);
+
+    let indexed_after = client.get_delegation_by_owner_label(&owner, &shared_label);
+    assert_eq!(indexed_after.id, new_id);
+    assert_eq!(indexed_after.status, DelegationStatus::Active);
+}
+
 // ── Keeper Bounty Heartbeat Incentive Tests ────────────────────────────────────
 // NOTE: These tests use `setup_with_token` and treat `KeeperBountyStatus` as a
 // Result — both are pre-existing issues. Gated until the API stabilises.
@@ -3184,6 +3477,7 @@ fn test_keeper_bounty_paid_event_is_emitted() {
     assert_eq!(event.delegation_id, id);
     assert_eq!(event.keeper, keeper);
     assert_eq!(event.bounty_amount_stroops, KEEPER_BOUNTY_AMOUNT_STROOPS);
+}
 }
 
 // ── Emergency delegation circuit breaker ────────────────────────────────────
@@ -4300,4 +4594,279 @@ fn test_keeper_reads_extend_persistent_ttl() {
         .set_sequence_number(keepers_expiry - PERSISTENT_BUMP_THRESHOLD + 1);
     assert_eq!(client.resolve_execution_keeper(&id), primary);
     assert!(persistent_ttl(&env, &client.address, &keepers_key) > PERSISTENT_BUMP_THRESHOLD);
+}
+
+/// Rollback must never regress the delegation nonce: snapshots taken before a
+/// `revoke_delegation_key` carry the older, lower nonce, and restoring one
+/// would re-enable keys that were explicitly invalidated.
+#[test]
+fn test_rollback_preserves_nonce_after_key_revocation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Nonce_Rollback");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+    assert_eq!(client.get_delegation_nonce(&id), 0);
+
+    // Revoking the key bumps the nonce to 1 and stores a v2 snapshot.
+    assert_eq!(client.revoke_delegation_key(&id), 1);
+    assert_eq!(client.get_delegation_version(&id), 2);
+
+    // Rolling back to the v1 snapshot (nonce 0) must not regress the nonce.
+    client.rollback_delegation(&id, &1u32);
+    let record = client.get_delegation(&id);
+    assert_eq!(record.nonce, 1);
+    assert_eq!(client.get_delegation_nonce(&id), 1);
+
+    // The pre-revocation nonce stays unauthorized; only the current one works.
+    assert!(!client.is_authorized_with_nonce(&id, &agent_id, &0u64));
+    assert!(client.is_authorized_with_nonce(&id, &agent_id, &1u64));
+
+    // A DelegationRolledBack event must have been emitted.
+    let events = env.events().all();
+    let found = events.iter().any(|(_, topics, _)| {
+        let t: soroban_sdk::Vec<soroban_sdk::Val> = topics;
+        t.len() >= 2
+            && Symbol::try_from_val(&env, &t.get(0).unwrap()).ok() == Some(symbol_short!("deleg"))
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).ok() == Some(symbol_short!("rollback"))
+    });
+    assert!(found, "DelegationRolledBack event not emitted");
+}
+
+/// Spend recording is restricted to the permissions contract: `agent_id` is
+/// public on the delegation record, so without caller auth any third party
+/// could exhaust the sliding-window rate limit or per-merchant spend cap.
+#[test]
+fn test_spend_entrypoints_require_permissions_contract_auth() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+    env.ledger().set_sequence_number(1_000);
+
+    let label = Symbol::new(&env, "Spend_Auth");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100_000);
+    client.set_spend_rate_limit(&id, &14_400u32, &500i128);
+
+    let merchant = Address::generate(&env);
+    let mut allowed = Vec::new(&env);
+    allowed.push_back(merchant.clone());
+    client.set_merchant_filter(
+        &id,
+        &DelegationMerchantFilter {
+            allowed_merchants: allowed,
+            is_strict_whitelist: true,
+            max_per_merchant_stroops: 500,
+        },
+    );
+
+    // Drop all recorded authorizations: neither entrypoint may proceed.
+    env.set_auths(&[]);
+    assert!(client
+        .try_check_and_record_spend(&id, &agent_id, &100i128)
+        .is_err());
+    assert!(client
+        .try_authorize_merchant_checkout(&id, &agent_id, &merchant, &100)
+        .is_err());
+
+    // No spend was recorded against either cap.
+    assert_eq!(
+        client.get_spend_rate_limit(&id).unwrap().current_window_spend,
+        0
+    );
+    assert_eq!(client.get_merchant_spent(&id, &merchant), 0);
+}
+
+/// With `max_window_spend_stroops == i128::MAX`, saturating arithmetic would
+/// pin the accumulator at i128::MAX and let every subsequent spend pass the
+/// cap check. `checked_add` must reject the overflow instead.
+#[test]
+fn test_spend_rate_limit_i128_max_cap_cannot_be_bypassed() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+    env.ledger().set_sequence_number(1_000);
+
+    let label = Symbol::new(&env, "Max_Cap");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1_000_000);
+
+    client.set_spend_rate_limit(&id, &u32::MAX, &i128::MAX);
+
+    // First spend fills the accumulator exactly to i128::MAX — allowed.
+    let limit = client.check_and_record_spend(&id, &agent_id, &i128::MAX);
+    assert_eq!(limit.current_window_spend, i128::MAX);
+
+    // Any further spend overflows i128 and must be rejected rather than
+    // saturating back to i128::MAX and bypassing the cap.
+    let result = client.try_check_and_record_spend(&id, &agent_id, &1i128);
+    assert_eq!(result, Err(Ok(DelegationError::SpendRateLimitExceeded)));
+    assert_eq!(
+        client.get_spend_rate_limit(&id).unwrap().current_window_spend,
+        i128::MAX
+    );
+}
+
+#[test]
+fn test_submit_heartbeat_rejects_zero_address() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let zero_address = Address::from_str(&env, ZERO_ACCOUNT_STRKEY);
+    let result = client.try_submit_heartbeat(&zero_address);
+    assert_eq!(result, Err(Ok(DelegationError::InvalidParam)));
+}
+
+#[test]
+fn test_submit_heartbeat_emits_event() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let keeper = Address::generate(&env);
+    client.submit_heartbeat(&keeper);
+
+    let events = env.events().all();
+    let found = events.iter().any(|(_, topics, _)| {
+        let t: soroban_sdk::Vec<soroban_sdk::Val> = topics;
+        t.len() >= 2
+            && Symbol::try_from_val(&env, &t.get(0).unwrap()).ok() == Some(symbol_short!("deleg"))
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).ok()
+                == Some(symbol_short!("kpr_hb"))
+    });
+    assert!(found, "KeeperHeartbeat event not emitted");
+}
+
+#[test]
+fn test_remove_delegation_keepers_removes_assignment() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Keepers_Remove");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+    assert!(client.get_delegation_keepers(&id).is_some());
+
+    // Remove the keeper assignment
+    let result = client.remove_delegation_keepers(&id);
+    assert_eq!(result, true);
+    assert!(client.get_delegation_keepers(&id).is_none());
+
+    // Verify event was emitted
+    let events = env.events().all();
+    let found = events.iter().any(|(_, topics, _)| {
+        let t: soroban_sdk::Vec<soroban_sdk::Val> = topics;
+        t.len() >= 2
+            && Symbol::try_from_val(&env, &t.get(0).unwrap()).ok() == Some(symbol_short!("deleg"))
+            && Symbol::try_from_val(&env, &t.get(1).unwrap()).ok()
+                == Some(symbol_short!("kpr_clr"))
+    });
+    assert!(found, "KeeperAssignmentCleared event not emitted");
+}
+
+#[test]
+fn test_remove_delegation_keepers_idempotent_when_no_assignment() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "No_Keepers_Remove");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    // No keepers configured
+    let result = client.remove_delegation_keepers(&id);
+    assert_eq!(result, false);
+
+    // A second call must also return false, not error
+    let result = client.remove_delegation_keepers(&id);
+    assert_eq!(result, false);
+}
+
+#[test]
+fn test_remove_delegation_keepers_requires_owner_auth() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Auth_Check_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    let other = Address::generate(&env);
+    let result = client.try_remove_delegation_keepers(&id);
+    assert_eq!(result, Err(Ok(DelegationError::NotAuthorized)));
+}
+
+#[test]
+fn test_resolve_execution_keeper_rejects_paused_delegation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Paused_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    client.pause_delegation(&id);
+    let result = client.try_resolve_execution_keeper(&id);
+    assert_eq!(result, Err(Ok(DelegationError::NotActive)));
+}
+
+#[test]
+fn test_resolve_execution_keeper_rejects_expired_delegation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Expired_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    env.ledger().set_sequence_number(200);
+
+    let result = client.try_resolve_execution_keeper(&id);
+    assert_eq!(result, Err(Ok(DelegationError::Expired)));
+}
+
+#[test]
+fn test_resolve_execution_keeper_rejects_revoked_delegation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Revoked_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    client.revoke_delegation(&id);
+    let result = client.try_resolve_execution_keeper(&id);
+    assert_eq!(result, Err(Ok(DelegationError::NotActive)));
+}
+
+#[test]
+fn test_resolve_execution_keeper_still_works_after_clearing_keepers() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Clear_Keepers");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let primary = Address::generate(&env);
+    let secondary = Address::generate(&env);
+    client.set_delegation_keepers(&id, &primary, &secondary);
+
+    // Remove keepers
+    client.remove_delegation_keepers(&id);
+    assert!(client.get_delegation_keepers(&id).is_none());
+
+    // Now resolve_execution_keeper should return KeepersNotConfigured
+    let result = client.try_resolve_execution_keeper(&id);
+    assert_eq!(result, Err(Ok(DelegationError::KeepersNotConfigured)));
+}
+
 }

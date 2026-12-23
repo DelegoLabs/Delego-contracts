@@ -189,3 +189,55 @@ fn funding_created_escrow_with_lst_marks_it_funded_and_settles() {
         1_000
     );
 }
+
+/// Issue #832: `SettledWithPartialRefund` must split LST collateral pro rata
+/// instead of paying the merchant 100% of the locked principal.
+fn partial_record(env: &Env, shares: i128) -> delego_escrow::lst_support::LstCollateralRecord {
+    delego_escrow::lst_support::LstCollateralRecord {
+        order_id: 1,
+        lst_token_address: Address::generate(env),
+        initial_share_balance: shares,
+        exchange_rate_snapshot: LST_RATE_SCALE,
+    }
+}
+
+#[test]
+fn partial_refund_lst_split_50_50() {
+    let env = Env::default();
+    let record = partial_record(&env, 1_000);
+    // Rate unchanged: the merchant gets exactly half the shares.
+    let s = delego_escrow::lst_support::split_pro_rata(&record, LST_RATE_SCALE, 500, 1_000)
+        .unwrap();
+    assert_eq!(s.merchant_shares, 500);
+    assert_eq!(s.buyer_shares, 500);
+    assert_eq!(s.merchant_shares + s.buyer_shares, 1_000);
+}
+
+#[test]
+fn partial_refund_lst_split_70_30_with_yield_to_buyer() {
+    let env = Env::default();
+    let record = partial_record(&env, 1_000);
+    // Shares appreciated 2x: the merchant still receives only 70% of the
+    // original value (350 shares); the refund portion and all yield go to the
+    // buyer.
+    let s = delego_escrow::lst_support::split_pro_rata(
+        &record,
+        2 * LST_RATE_SCALE,
+        700,
+        1_000,
+    )
+    .unwrap();
+    assert_eq!(s.merchant_shares, 350);
+    assert_eq!(s.buyer_shares, 650);
+    assert_eq!(s.merchant_shares + s.buyer_shares, 1_000);
+}
+
+#[test]
+fn partial_refund_lst_split_rejects_bad_ratio() {
+    let env = Env::default();
+    let record = partial_record(&env, 1_000);
+    assert_eq!(
+        delego_escrow::lst_support::split_pro_rata(&record, LST_RATE_SCALE, 1_001, 1_000),
+        Err(EscrowError::InvalidAmount)
+    );
+}

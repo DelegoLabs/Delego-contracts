@@ -26,7 +26,7 @@ pub const LST_RATE_SCALE: i128 = 10_000_000;
 
 /// Share-based record of LST collateral locked for one order.
 #[contracttype]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct LstCollateralRecord {
     /// Escrow / order identifier the collateral belongs to.
     pub order_id: u64,
@@ -243,6 +243,59 @@ pub fn split_on_completion(
     })
 }
 
+/// Split the locked shares for a partially refunded escrow (issue #832).
+///
+/// The merchant receives shares worth `released_amount / total_amount` of the
+/// original locked value at the current exchange rate (capped at the locked
+/// share count); every remaining share — the refunded principal portion plus
+/// all staking appreciation — returns to the buyer, so no share is stranded
+/// or overpaid.
+pub fn split_pro_rata(
+    record: &LstCollateralRecord,
+    current_rate: i128,
+    released_amount: i128,
+    total_amount: i128,
+) -> Result<LstSettlement, EscrowError> {
+    if total_amount <= 0 || released_amount < 0 || released_amount > total_amount {
+        return Err(EscrowError::InvalidAmount);
+    }
+    let original_value = share_value(record.initial_share_balance, record.exchange_rate_snapshot)?;
+    let merchant_value = original_value
+        .checked_mul(released_amount)
+        .and_then(|v| v.checked_div(total_amount))
+        .ok_or(EscrowError::MathOverflow)?;
+    let needed = shares_for_value(merchant_value, current_rate)?;
+    let merchant_shares = if needed > record.initial_share_balance {
+        record.initial_share_balance
+    } else {
+        needed
+    };
+    let buyer_shares = record
+        .initial_share_balance
+        .checked_sub(merchant_shares)
+        .ok_or(EscrowError::MathOverflow)?;
+    Ok(LstSettlement {
+        merchant_shares,
+        buyer_shares,
+    })
+}
+
+/// Settle the LST collateral of a `SettledWithPartialRefund` escrow,
+/// splitting shares pro rata by `released_amount / total_amount`
+/// (issue #832).
+pub fn settle_pro_rata(
+    env: &Env,
+    order_id: u64,
+    merchant: &Address,
+    released_amount: i128,
+    total_amount: i128,
+) -> Result<LstSettlement, EscrowError> {
+    settle_with(env, order_id, merchant, |record| {
+        let rate = exchange_rate(env, &record.lst_token_address)?;
+        split_pro_rata(record, rate, released_amount, total_amount)
+    }, released_amount > 0)
+}
+
 /// Settle the LST collateral for `order_id` and clear its record.
 ///
 /// With `completed = true` the merchant receives the original value in shares
@@ -255,6 +308,29 @@ pub fn settle(
     merchant: &Address,
     completed: bool,
 ) -> Result<LstSettlement, EscrowError> {
+    settle_with(env, order_id, merchant, |record| {
+        if completed {
+            let rate = exchange_rate(env, &record.lst_token_address)?;
+            split_on_completion(record, rate)
+        } else {
+            Ok(LstSettlement {
+                merchant_shares: 0,
+                buyer_shares: record.initial_share_balance,
+            })
+        }
+    }, completed)
+}
+
+fn settle_with<F>(
+    env: &Env,
+    order_id: u64,
+    merchant: &Address,
+    split: F,
+    completed: bool,
+) -> Result<LstSettlement, EscrowError>
+where
+    F: FnOnce(&LstCollateralRecord) -> Result<LstSettlement, EscrowError>,
+{
     let key = Key::LstCollateral(order_id);
     let record: LstCollateralRecord = env
         .storage()
@@ -268,15 +344,7 @@ pub fn settle(
         .get(&buyer_key)
         .ok_or(EscrowError::LstCollateralNotFound)?;
 
-    let settlement = if completed {
-        let rate = exchange_rate(env, &record.lst_token_address)?;
-        split_on_completion(&record, rate)?
-    } else {
-        LstSettlement {
-            merchant_shares: 0,
-            buyer_shares: record.initial_share_balance,
-        }
-    };
+    let settlement = split(&record)?;
 
     // Clear state before any external transfer (checks-effects-interactions).
     env.storage().persistent().remove(&key);
@@ -304,6 +372,18 @@ pub fn settle(
         ),
     );
     Ok(settlement)
+}
+
+/// Detach the LST collateral for `order_id` for emergency recovery, clearing
+/// its records and returning `(lst_token, shares)` so the caller can move the
+/// shares with its own guarded transfer. Returns `None` when no LST
+/// collateral is locked.
+pub fn take_for_recovery(env: &Env, order_id: u64) -> Option<(Address, i128)> {
+    let key = Key::LstCollateral(order_id);
+    let record: LstCollateralRecord = env.storage().persistent().get(&key)?;
+    env.storage().persistent().remove(&key);
+    env.storage().persistent().remove(&Key::LstBuyer(order_id));
+    Some((record.lst_token_address, record.initial_share_balance))
 }
 
 #[cfg(test)]

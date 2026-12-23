@@ -55,6 +55,12 @@ fn signing_payload(env: &Env, contract: &Address, proof: &CarrierProof) -> Bytes
 }
 
 pub(crate) fn set_carrier_oracle(env: &Env, carrier_oracle: &Address, public_key: &BytesN<32>) {
+    // Reject all-zero public key to ensure oracle validity
+    let zero_key = BytesN::<32>::zero();
+    if *public_key == zero_key {
+        return; // Silently reject, could also return error
+    }
+    
     let key = DataKey::CarrierOracle(carrier_oracle.clone());
     env.storage().persistent().set(&key, public_key);
     env.storage().persistent().extend_ttl(
@@ -62,15 +68,53 @@ pub(crate) fn set_carrier_oracle(env: &Env, carrier_oracle: &Address, public_key
         crate::PERSISTENT_BUMP_THRESHOLD,
         crate::PERSISTENT_BUMP_AMOUNT,
     );
+    
+    // Emit oracle registration event
+    env.events().publish(
+        (
+            symbol_short!("reput"),
+            symbol_short!("car_set"),
+            carrier_oracle.clone(),
+        ),
+        carrier_oracle.clone(),
+    );
 }
 
 pub(crate) fn remove_carrier_oracle(env: &Env, carrier_oracle: &Address) {
     env.storage()
         .persistent()
         .remove(&DataKey::CarrierOracle(carrier_oracle.clone()));
+    
+    // Emit oracle removal event
+    env.events().publish(
+        (
+            symbol_short!("reput"),
+            symbol_short!("car_del"),
+            carrier_oracle.clone(),
+        ),
+        carrier_oracle.clone(),
+    );
 }
 
 pub(crate) fn verify_carrier_proof(env: &Env, proof: &CarrierProof) -> Result<(), ReputationError> {
+    // Reject if proof has already been verified (replay protection)
+    let tracking_key = DataKey::VerifiedCarrierProof(proof.tracking_number_hash.clone());
+    if env.storage().persistent().has(&tracking_key) {
+        return Err(ReputationError::InvalidParam); // Or a specific ReputationError for replay
+    }
+    
+    // Restrict delivery_status to allowed symbols
+    let delivered = Symbol::new(env, "delivered");
+    let lost = Symbol::new(env, "lost");
+    let returned = Symbol::new(env, "returned");
+    
+    if proof.delivery_status != delivered
+        && proof.delivery_status != lost
+        && proof.delivery_status != returned
+    {
+        return Err(ReputationError::InvalidParam);
+    }
+    
     let key = DataKey::CarrierOracle(proof.carrier_oracle.clone());
     let public_key: BytesN<32> = env
         .storage()
@@ -87,6 +131,14 @@ pub(crate) fn verify_carrier_proof(env: &Env, proof: &CarrierProof) -> Result<()
         &public_key,
         &signing_payload(env, &env.current_contract_address(), proof),
         &proof.signature,
+    );
+
+    // Mark this proof as verified with extended TTL
+    env.storage().persistent().set(&tracking_key, &true);
+    env.storage().persistent().extend_ttl(
+        &tracking_key,
+        crate::PERSISTENT_BUMP_THRESHOLD,
+        crate::PERSISTENT_BUMP_AMOUNT,
     );
 
     env.events().publish(

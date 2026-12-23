@@ -25,10 +25,10 @@ pub const TIER_2_DISCOUNT_BPS: u32 = 75;
 /// # Returns
 /// * The discounted fee in basis points, floored at `0` using saturating subtraction.
 pub fn calculate_discounted_fee(base_fee_bps: u32, governance_stake: i128) -> u32 {
-    if governance_stake >= 100_000_0000000 {
-        base_fee_bps.saturating_sub(150) // 1.5% discount
-    } else if governance_stake >= 10_000_0000000 {
-        base_fee_bps.saturating_sub(75) // 0.75% discount
+    if governance_stake >= TIER_1_STAKE_THRESHOLD {
+        base_fee_bps.saturating_sub(TIER_1_DISCOUNT_BPS)
+    } else if governance_stake >= TIER_2_STAKE_THRESHOLD {
+        base_fee_bps.saturating_sub(TIER_2_DISCOUNT_BPS)
     } else {
         base_fee_bps
     }

@@ -75,7 +75,10 @@ pub use amm_router::{AmmPoolPair, AmmRouteExecuted, AmmRouteHop};
 
 /// Emergency detach of compromised external DeFi pools (issue #597).
 pub mod emergency_unwind;
-pub use emergency_unwind::{DefiPoolDetachApproved, DefiPoolDetachedEvent, EmergencyUnwindTrait};
+pub use emergency_unwind::{
+    DefiPoolDetachApproved, DefiPoolDetachedEvent, DefiPoolReattachApproved, DefiPoolReattachedEvent,
+    EmergencyUnwindTrait, StrandedPrincipalReconciledEvent,
+};
 
 /// Minimum yield threshold guard for escrow staking (issue #596).
 pub mod yield_guard;
@@ -113,6 +116,8 @@ pub mod lst_support;
 pub use lst_support::{LstCollateralRecord, LstWhitelistUpdated};
 /// Health factor floor enforcement for staked escrow vaults (issue #593).
 pub mod vault_safety;
+pub mod gas_surcharge;
+pub mod fee_calculation;
 pub use vault_safety::{assert_vault_health, HealthFactorWarning};
 
 mod admin_actions;
@@ -2543,6 +2548,10 @@ pub enum DataKey {
 // | 624 | LstCollateralNotFound | next major |
 // | 625 | LstCollateralAlreadyRecorded | next major |
 // | 626 | UnsafeHealthFactor | next major |
+// | 627 | SurchargeNotFound | next major |
+// | 628 | SurchargeAlreadyClaimed | next major |
+// | 629 | SurchargeUnauthorizedClaimer | next major |
+// | 630 | SurchargeClaimWindowExpired | next major |
 //
 // # Allocating new variants
 //
@@ -2893,6 +2902,14 @@ pub enum EscrowError {
     /// The operation would push a staked vault's health factor
     /// (`collateral_value / debt_value`) below the 1.25 floor (issue #593).
     UnsafeHealthFactor = 626,
+    /// No priority surcharge is recorded for the escrow (issue #840).
+    SurchargeNotFound = 627,
+    /// The priority surcharge has already been claimed (issue #840).
+    SurchargeAlreadyClaimed = 628,
+    /// The caller is not the relayer the surcharge was recorded for (issue #840).
+    SurchargeUnauthorizedClaimer = 629,
+    /// The surcharge claim falls outside the target ledger window (issue #840).
+    SurchargeClaimWindowExpired = 630,
     /// Milestone schedule is empty, too long, has duplicate ids, non-positive
     /// amounts, pre-completed entries, or an overflowing total.
     InvalidMilestoneSchedule = 470,
@@ -2954,6 +2971,15 @@ pub enum EscrowError {
     SubItemAlreadyResolved = 502,
     /// The oracle contract invocation failed.
     OracleInvocationFailed = 503,
+    /// The evidence submitter is neither the escrow's buyer nor its seller.
+    NotADisputeParty = 631,
+    /// The dispute resolution deadline has passed; evidence can no longer be
+    /// submitted.
+    DisputeDeadlineExpired = 632,
+    /// The submitter has reached the per-party evidence digest limit.
+    EvidenceDigestLimitExceeded = 633,
+    /// The submitted evidence digest was already recorded by this party.
+    DuplicateEvidenceDigest = 634,
 }
 
 pub fn execute_atomic_operation<F, T>(env: &Env, f: F) -> Result<T, EscrowError>
@@ -3175,6 +3201,10 @@ impl_escrow_error_try_from! {
     624 => LstCollateralNotFound,
     625 => LstCollateralAlreadyRecorded,
     626 => UnsafeHealthFactor,
+    627 => SurchargeNotFound,
+    628 => SurchargeAlreadyClaimed,
+    629 => SurchargeUnauthorizedClaimer,
+    630 => SurchargeClaimWindowExpired,
     470 => InvalidMilestoneSchedule,
     471 => MilestoneNotFound,
     472 => MilestoneAlreadyReleased,
@@ -3201,6 +3231,10 @@ impl_escrow_error_try_from! {
     501 => EscrowNotEligibleForRescue,
     502 => SubItemAlreadyResolved,
     503 => OracleInvocationFailed,
+    631 => NotADisputeParty,
+    632 => DisputeDeadlineExpired,
+    633 => EvidenceDigestLimitExceeded,
+    634 => DuplicateEvidenceDigest,
 }
 
 impl TryFrom<&soroban_sdk::Error> for EscrowError {
@@ -5707,9 +5741,13 @@ impl EscrowContract {
         merchant: &Address,
         amount: i128,
     ) -> Result<i128, EscrowError> {
-        let min_fee = Self::get_min_fee_stroops(env.clone());
         let fee_config: FeeConfig = Self::get_fee_config(env.clone())?;
-        let min_fee = fee_config.min_fee_floor_stroops;
+        // Both the admin-set `MinFeeStroops` (issue #362) and the config's
+        // `min_fee_floor_stroops` act as floors; the stricter one wins (#828).
+        let min_fee = core::cmp::max(
+            Self::get_min_fee_stroops(env.clone()),
+            fee_config.min_fee_floor_stroops,
+        );
         let max_fee = fee_config.max_fee_ceiling_stroops;
 
         let shares: soroban_sdk::Vec<TreasuryShare> = env
@@ -5722,11 +5760,12 @@ impl EscrowContract {
             let mut total_fee: i128 = 0;
             let mut total_bps: u32 = 0;
             for share in shares.iter() {
-                total_fee += bps_fee(amount, share.bps);
                 total_fee = total_fee
                     .checked_add(bps_fee(amount, share.bps))
                     .ok_or(EscrowError::MathOverflow)?;
-                total_bps += share.bps;
+                total_bps = total_bps
+                    .checked_add(share.bps)
+                    .ok_or(EscrowError::MathOverflow)?;
             }
             (total_fee, total_bps)
         } else {
@@ -6290,6 +6329,21 @@ impl EscrowContract {
         router: Address,
         route: PathRoute,
     ) -> Result<PathExecutionResult, EscrowError> {
+        // Issue #830: the router is an untrusted external contract, so the
+        // whole settlement runs under the reentrancy guard.
+        with_reentrancy_guard(&env, || {
+            Self::execute_path_payment_inner(&env, escrow_id, settled_by, router, route)
+        })
+    }
+
+    fn execute_path_payment_inner(
+        env: &Env,
+        escrow_id: u64,
+        settled_by: Address,
+        router: Address,
+        route: PathRoute,
+    ) -> Result<PathExecutionResult, EscrowError> {
+        let env = env.clone();
         settled_by.require_auth();
         if is_zero_address(&env, &router) {
             return Err(EscrowError::InvalidAddress);
@@ -6321,6 +6375,15 @@ impl EscrowContract {
             return Err(EscrowError::ZeroAmount);
         }
 
+        // Issue #830: unwind any Blend position *before* routing so the
+        // escrowed principal is liquid and the balance snapshot below is not
+        // perturbed by a later redeem.
+        blend_yield::redeem(&env, record.escrow_id);
+
+        let contract_address = env.current_contract_address();
+        let dest_client = soroban_sdk::token::Client::new(&env, &destination_token);
+        let dest_balance_before = dest_client.balance(&contract_address);
+
         let executed = env.try_invoke_contract::<PathExecutionResult, InvokeError>(
             &router,
             &Symbol::new(&env, "execute_path"),
@@ -6348,29 +6411,71 @@ impl EscrowContract {
             return Err(EscrowError::InsufficientEscrowBalance);
         }
 
-        blend_yield::redeem(&env, record.escrow_id);
+        // Issue #830: never trust the router's self-reported output. The
+        // destination tokens actually received by this contract must cover
+        // both the committed minimum and the amount the router claims to have
+        // delivered; otherwise paying `output_amount` would drain destination
+        // tokens belonging to other escrows.
+        let dest_balance_after = dest_client.balance(&contract_address);
+        let actual_delta = dest_balance_after
+            .checked_sub(dest_balance_before)
+            .ok_or(EscrowError::MathOverflow)?;
+        if actual_delta < bounds.min_output_amount {
+            return Err(EscrowError::SlippageExceeded);
+        }
+        if actual_delta < result.output_amount {
+            return Err(EscrowError::PathExecutionFailed);
+        }
+
+        Self::assert_value_conservation_invariant(&record, result.input_amount, 0)?;
         let token_client = soroban_sdk::token::Client::new(&env, &record.token);
         let payout = Self::compute_payout(&env, &record.seller, result.input_amount)?;
+        assert_value_conservation(result.input_amount, 0, payout.seller_net, payout.fee)?;
         Self::distribute_fee(&env, &token_client, payout.fee)?;
-        token_client.transfer(&env.current_contract_address(), &router, &payout.seller_net);
-        soroban_sdk::token::Client::new(&env, &destination_token).transfer(
-            &env.current_contract_address(),
-            &record.seller,
-            &result.output_amount,
-        );
+        token_client.transfer(&contract_address, &router, &payout.seller_net);
+        dest_client.transfer(&contract_address, &record.seller, &actual_delta);
 
         // Revoke any residual allowance the path-payment router may hold
         // after the swap execution (issue #599).
         token_safety::revoke_allowance_safe(&env, &record.token, &router);
 
+        // Refund the unused source allowance (issue #843): the route was
+        // allowed to spend up to `max_input_amount` (capped at what the
+        // escrow still holds); whatever it did not consume goes back to the
+        // buyer and is booked as refunded.
+        let max_source_amount = bounds.max_input_amount.min(remaining);
+        path_payment::resolve_path_payment(
+            &env,
+            &PathPaymentArgs {
+                order_id: escrow_id,
+                source_token: record.token.clone(),
+                destination_token: destination_token.clone(),
+                max_source_amount,
+                expected_destination_amount: result.output_amount,
+                min_destination_amount: bounds.min_output_amount,
+            },
+            &record.buyer,
+            result.input_amount,
+            result.output_amount,
+        )?;
+        let surplus = max_source_amount - result.input_amount;
+
         record.released_amount = record
             .released_amount
             .checked_add(result.input_amount)
             .ok_or(EscrowError::InsufficientEscrowBalance)?;
+        record.refunded_amount = record
+            .refunded_amount
+            .checked_add(surplus)
+            .ok_or(EscrowError::InsufficientEscrowBalance)?;
         let new_remaining = record.amount - record.released_amount - record.refunded_amount;
         let fully_released = new_remaining == 0;
         if fully_released {
-            record.status = EscrowStatus::Released;
+            record.status = if record.refunded_amount > 0 {
+                EscrowStatus::SettledWithPartialRefund
+            } else {
+                EscrowStatus::Released
+            };
         }
         record.updated_at = env.ledger().timestamp();
         env.storage().persistent().set(&key, &record);
@@ -6388,7 +6493,7 @@ impl EscrowContract {
                 seller: record.seller.clone(),
                 leg_count: route.legs.len(),
                 input_amount: result.input_amount,
-                output_amount: result.output_amount,
+                output_amount: actual_delta,
                 min_output_amount: bounds.min_output_amount,
                 max_input_amount: bounds.max_input_amount,
                 settled_by,
@@ -6963,8 +7068,8 @@ impl EscrowContract {
     }
 
     /// Resolve the current collateral value for `escrow_id` (using live LST
-    /// share valuation when LST collateral is locked, otherwise the escrowed
-    /// principal amount).
+    /// share valuation when LST collateral is locked, otherwise the remaining
+    /// escrowed principal `amount - released_amount - refunded_amount`).
     fn vault_collateral_value(env: &Env, escrow_id: u64) -> Result<i128, EscrowError> {
         if let Some(lst) = lst_support::collateral(env, escrow_id) {
             let rate = lst_support::exchange_rate(env, &lst.lst_token_address)?;
@@ -6975,7 +7080,13 @@ impl EscrowContract {
             .persistent()
             .get(&DataKey::Escrow(escrow_id))
             .ok_or(EscrowError::NotFound)?;
-        Ok(record.amount)
+        // Value only the principal still held: partial releases and refunds
+        // have already left the escrow and no longer back the vault.
+        record
+            .amount
+            .checked_sub(record.released_amount)
+            .and_then(|v| v.checked_sub(record.refunded_amount))
+            .ok_or(EscrowError::MathOverflow)
     }
 
     /// Compute the current health factor (in basis points, where `10_000` = 1.0)
@@ -7049,8 +7160,20 @@ impl EscrowContract {
             .persistent()
             .get(&DataKey::Escrow(escrow_id))
             .ok_or(EscrowError::NotFound)?;
+        if record.status == EscrowStatus::SettledWithPartialRefund {
+            // Issue #832: only the released fraction of the principal belongs
+            // to the merchant; the refunded fraction (and its yield) goes
+            // back to the buyer.
+            return lst_support::settle_pro_rata(
+                &env,
+                escrow_id,
+                &record.seller,
+                record.released_amount,
+                record.amount,
+            );
+        }
         let completed = match record.status {
-            EscrowStatus::Released | EscrowStatus::SettledWithPartialRefund => true,
+            EscrowStatus::Released => true,
             EscrowStatus::Refunded
             | EscrowStatus::Cancelled
             | EscrowStatus::CancelledByMutualConsent => false,
@@ -7117,9 +7240,14 @@ impl EscrowContract {
             ),
             None => false,
         };
-        if stake {
-            blend_yield::fund(&env, escrow_id, &record.token, net_received);
-        }
+        // `blend_yield::fund` reports whether the deposit actually reached the
+        // pool: a detached pool (issue #597) skips supply even when
+        // `should_stake` approved it (issue #831).
+        let staked = if stake {
+            blend_yield::fund(&env, escrow_id, &record.token, net_received)?
+        } else {
+            false
+        };
         // Revoke any residual allowance the pool may hold after the deposit
         // (issue #599), and record the staking deposit ledger so the balance
         // can not be withdrawn within the same ledger (issue #594).
@@ -7130,7 +7258,7 @@ impl EscrowContract {
         // in the escrow's standard vault and no pool position was opened, so
         // stamping `FlashLoanKey::StakeDepositLedger` would incorrectly lock
         // same-ledger release/refund of an escrow that never staked (#767).
-        if stake {
+        if staked {
             if let Some(cfg) = blend_yield::config(&env, escrow_id) {
                 token_safety::revoke_allowance_safe(
                     &env,
@@ -8324,12 +8452,11 @@ impl EscrowContract {
         // tier ladder (issue #328). Succeeds on every successful release.
         update_merchant_volume_and_tier(env, &record.seller, release_amount);
 
-        record.released_amount = record
+        let new_released = record
             .released_amount
             .checked_add(release_amount)
             .ok_or(EscrowError::MathOverflow)?;
-        let total_disbursed = record
-            .released_amount
+        let total_disbursed = new_released
             .checked_add(record.refunded_amount)
             .ok_or(EscrowError::MathOverflow)?;
         let new_remaining = record
@@ -8339,6 +8466,19 @@ impl EscrowContract {
         // Terminal state is reached exactly when the remaining balance hits
         // zero, i.e. `released + refunded == amount`.
         let fully_released = new_remaining == 0;
+        let accrued_yield = if fully_released {
+            let yield_config: Option<YieldConfig> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::EscrowYieldConfig(escrow_id));
+            match yield_config.as_ref() {
+                Some(cfg) => Some(Self::compute_yield(&record, Some(cfg), env)?.0),
+                None => None,
+            }
+        } else {
+            None
+        };
+        record.released_amount = new_released;
         if fully_released {
             record.status = EscrowStatus::Released;
             Self::try_mint_purchase_receipt(env, &mut record);
@@ -8364,54 +8504,8 @@ impl EscrowContract {
             },
         );
 
-        if fully_released {
-            let yield_config: Option<YieldConfig> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::EscrowYieldConfig(escrow_id));
-            if let Some(cfg) = &yield_config {
-                let (yield_amount, held_seconds) = Self::compute_yield(&record, Some(cfg), env)?;
-
-                // An explicit `YieldSplitConfig` (issue #360) overrides the
-                // default 50/50 buyer/merchant split (issue #591).
-                let split_config: Option<YieldSplitConfig> = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::EscrowYieldSplitConfig(escrow_id));
-                let merchant_share_bps = split_config
-                    .map(|split| split.seller_yield_share_bps)
-                    .unwrap_or(DEFAULT_MERCHANT_YIELD_SHARE_BPS);
-
-                // Exact integer split: shares always sum to the gross yield.
-                let distribution = yield_splitter::compute_distribution(
-                    escrow_id,
-                    yield_amount,
-                    merchant_share_bps,
-                )?;
-
-                // Transfer both shares alongside the escrow disbursement and
-                // record the `YieldDistribution` on the ledger.
-                yield_splitter::disburse(
-                    env,
-                    &token_client,
-                    &record.buyer,
-                    &record.seller,
-                    &distribution,
-                );
-
-                env.events().publish(
-                    (symbol_short!("escrow"), symbol_short!("yield"), escrow_id),
-                    EscrowYieldSplitAccruedEvent {
-                        escrow_id,
-                        seller: record.seller.clone(),
-                        buyer: record.buyer.clone(),
-                        total_yield: distribution.gross_yield,
-                        seller_yield: distribution.merchant_yield_share,
-                        buyer_yield: distribution.buyer_yield_share,
-                        held_seconds,
-                    },
-                );
-            }
+        if let Some(yield_amount) = accrued_yield {
+            Self::disburse_configured_yield(env, &record, yield_amount)?;
         }
 
         Ok(PartialReleaseResult {
@@ -9455,13 +9549,13 @@ impl EscrowContract {
 
         // --- Effects: apply and persist all state mutations before any
         // external call (Checks-Effects-Interactions) ---
-        record.refunded_amount = record
+        let new_refunded = record
             .refunded_amount
             .checked_add(refund_amount)
             .ok_or(EscrowError::MathOverflow)?;
         let total_disbursed = record
             .released_amount
-            .checked_add(record.refunded_amount)
+            .checked_add(new_refunded)
             .ok_or(EscrowError::MathOverflow)?;
         let new_remaining = record
             .amount
@@ -9470,6 +9564,19 @@ impl EscrowContract {
         // Terminal state is reached exactly when the remaining balance hits
         // zero, i.e. `released + refunded == amount`.
         let fully_refunded = new_remaining == 0;
+        let accrued_yield = if fully_refunded {
+            let yield_config: Option<YieldConfig> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::EscrowYieldConfig(escrow_id));
+            match yield_config.as_ref() {
+                Some(cfg) => Some(Self::compute_yield(&record, Some(cfg), env)?.0),
+                None => None,
+            }
+        } else {
+            None
+        };
+        record.refunded_amount = new_refunded;
         if fully_refunded {
             record.status = EscrowStatus::Refunded;
             env.storage()
@@ -9505,74 +9612,8 @@ impl EscrowContract {
             &refund_amount,
         );
 
-        // On full refund, distribute accrued yield to buyer if yield config exists (issue #360)
-        if fully_refunded {
-            let yield_config: Option<YieldConfig> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::EscrowYieldConfig(escrow_id));
-            if let Some(cfg) = &yield_config {
-                let (yield_amount, held_seconds) = Self::compute_yield(&record, Some(cfg), env)?;
-                
-                // Check if yield split configuration exists (issue #360)
-                let split_config: Option<YieldSplitConfig> = env
-                    .storage()
-                    .persistent()
-                    .get(&DataKey::EscrowYieldSplitConfig(escrow_id));
-                
-                match split_config {
-                    Some(split) => {
-                        // Calculate buyer's share of yield (inverse of seller's share)
-                        let seller_yield = (yield_amount * split.seller_yield_share_bps as i128) / 10_000i128;
-                        let buyer_yield = yield_amount - seller_yield;
-                        
-                        // Transfer buyer's yield share
-                        if buyer_yield > 0 {
-                            token_client.transfer(
-                                &env.current_contract_address(),
-                                &record.buyer,
-                                &buyer_yield,
-                            );
-                        }
-                        
-                        // Emit the split yield event for refund completion (issue #360)
-                        env.events().publish(
-                            (symbol_short!("escrow"), symbol_short!("yield"), escrow_id),
-                            EscrowYieldSplitAccruedEvent {
-                                escrow_id,
-                                seller: record.seller.clone(),
-                                buyer: record.buyer.clone(),
-                                total_yield: yield_amount,
-                                seller_yield,
-                                buyer_yield,
-                                held_seconds,
-                            },
-                        );
-                    }
-                    None => {
-                        // Backward compatibility: on refund without split config,
-                        // buyer gets 100% of yield (fair allocation for refund scenario)
-                        if yield_amount > 0 {
-                            token_client.transfer(
-                                &env.current_contract_address(),
-                                &record.buyer,
-                                &yield_amount,
-                            );
-                        }
-                        
-                        // Emit the legacy yield event
-                        env.events().publish(
-                            (symbol_short!("escrow"), symbol_short!("yield"), escrow_id),
-                            EscrowYieldAccruedEvent {
-                                escrow_id,
-                                seller: record.seller.clone(),
-                                yield_amount,
-                                held_seconds,
-                            },
-                        );
-                    }
-                }
-            }
+        if let Some(yield_amount) = accrued_yield {
+            Self::disburse_configured_yield(env, &record, yield_amount)?;
         }
 
         Ok(PartialRefundResult {
@@ -11522,8 +11563,9 @@ impl EscrowContract {
 
     /// Register merchant sub-orders under a funded parent escrow.
     ///
-    /// Buyer or admin only. The sum of sub-order amounts may not exceed the
-    /// parent escrow amount, and sub-orders may only be registered once.
+    /// Buyer or admin only. The sum of sub-order amounts must equal the
+    /// parent escrow's remaining principal, and sub-orders may only be
+    /// registered once.
     pub fn register_sub_order(
         env: Env,
         caller: Address,
@@ -11546,11 +11588,22 @@ impl EscrowContract {
             return Err(EscrowError::InvalidStatus);
         }
         let total = sub_orders::sum_amounts(&orders)?;
-        if total > record.amount {
+        let remaining = record
+            .amount
+            .checked_sub(record.released_amount)
+            .and_then(|v| v.checked_sub(record.refunded_amount))
+            .ok_or(EscrowError::MathOverflow)?;
+        if total > remaining {
             return Err(EscrowError::ExceedsTotalEscrowAmount);
         }
+        // Issue #833: sub-orders must cover the whole remaining principal,
+        // otherwise the uncovered remainder is stranded once every sub-order
+        // reaches a terminal state.
+        if total != remaining {
+            return Err(EscrowError::InvalidAmount);
+        }
         Self::enter_release(&env)?;
-        sub_orders::register(&env, escrow_id, total, orders)?;
+        sub_orders::register(&env, escrow_id, remaining, orders)?;
         Self::exit_release(&env);
         Ok(())
     }
@@ -11597,12 +11650,8 @@ impl EscrowContract {
         Self::enter_release(&env)?;
         let (order, parent_status) = sub_orders::release(&env, escrow_id, sub_order_id)?;
 
-        let token = soroban_sdk::token::Client::new(&env, &record.token);
-        token.transfer(
-            &env.current_contract_address(),
-            &order.merchant,
-            &order.amount,
-        );
+        Self::assert_value_conservation_invariant(&record, order.amount, 0)?;
+        let (seller_net, fee) = Self::pay_sub_order_merchant(&env, &record, &order)?;
         record.released_amount = record
             .released_amount
             .checked_add(order.amount)
@@ -11610,12 +11659,68 @@ impl EscrowContract {
         if let Some(status) = parent_status {
             record.status = status;
         }
-        record.updated_at = env.ledger().timestamp();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Escrow(escrow_id), &record);
+        Self::store_sub_order_parent(&env, escrow_id, &record);
+        Self::emit_sub_order_settled(&env, escrow_id, &order, &record, seller_net, fee, 0);
         Self::exit_release(&env);
         Ok(order)
+    }
+
+    /// Pay one released sub-order to its merchant: unwind any Blend position
+    /// first, then split the platform fee exactly like a regular release
+    /// (issue #833). Returns `(seller_net, fee)`.
+    fn pay_sub_order_merchant(
+        env: &Env,
+        record: &EscrowRecord,
+        order: &SubOrder,
+    ) -> Result<(i128, i128), EscrowError> {
+        blend_yield::redeem(env, record.escrow_id);
+        let token = soroban_sdk::token::Client::new(env, &record.token);
+        let payout = Self::compute_payout(env, &order.merchant, order.amount)?;
+        assert_value_conservation(order.amount, 0, payout.seller_net, payout.fee)?;
+        Self::distribute_fee(env, &token, payout.fee)?;
+        token.transfer(
+            &env.current_contract_address(),
+            &order.merchant,
+            &payout.seller_net,
+        );
+        Ok((payout.seller_net, payout.fee))
+    }
+
+    /// Persist the parent escrow after a sub-order settlement and bump its TTL.
+    fn store_sub_order_parent(env: &Env, escrow_id: u64, record: &EscrowRecord) {
+        let mut record = record.clone();
+        record.updated_at = env.ledger().timestamp();
+        let key = DataKey::Escrow(escrow_id);
+        env.storage().persistent().set(&key, &record);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    }
+
+    /// Lifecycle event for a settled sub-order:
+    /// `(sub_order_id, merchant, seller_net, fee, buyer_refund, parent_status)`.
+    fn emit_sub_order_settled(
+        env: &Env,
+        escrow_id: u64,
+        order: &SubOrder,
+        record: &EscrowRecord,
+        seller_net: i128,
+        fee: i128,
+        buyer_refund: i128,
+    ) {
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("subsettl"), escrow_id),
+            (
+                order.sub_order_id,
+                order.merchant.clone(),
+                seller_net,
+                fee,
+                buyer_refund,
+                record.status.clone(),
+            ),
+        );
     }
 
     /// Mark one funded sub-order as disputed without locking sibling funds.
@@ -11680,31 +11785,46 @@ impl EscrowContract {
         let (order, parent_status) =
             sub_orders::resolve(&env, escrow_id, sub_order_id, outcome)?;
 
-        let token = soroban_sdk::token::Client::new(&env, &record.token);
-        let contract = env.current_contract_address();
-        match order.status {
+        let (seller_net, fee, buyer_refund) = match order.status {
             EscrowStatus::Released => {
-                token.transfer(&contract, &order.merchant, &order.amount);
+                Self::assert_value_conservation_invariant(&record, order.amount, 0)?;
+                let (seller_net, fee) = Self::pay_sub_order_merchant(&env, &record, &order)?;
                 record.released_amount = record
                     .released_amount
                     .checked_add(order.amount)
                     .ok_or(EscrowError::MathOverflow)?;
+                (seller_net, fee, 0)
             }
             EscrowStatus::Refunded => {
-                token.transfer(&contract, &record.buyer, &order.amount);
+                Self::assert_value_conservation_invariant(&record, 0, order.amount)?;
+                assert_value_conservation(order.amount, order.amount, 0, 0)?;
+                blend_yield::redeem(&env, record.escrow_id);
+                soroban_sdk::token::Client::new(&env, &record.token).transfer(
+                    &env.current_contract_address(),
+                    &record.buyer,
+                    &order.amount,
+                );
                 record.refunded_amount = record
                     .refunded_amount
                     .checked_add(order.amount)
                     .ok_or(EscrowError::MathOverflow)?;
+                (0, 0, order.amount)
             }
             _ => return Err(EscrowError::InvalidStatus),
-        }
+        };
 
-        record.status = parent_status.unwrap_or(EscrowStatus::Disputed);
-        record.updated_at = env.ledger().timestamp();
-        env.storage()
-            .persistent()
-            .set(&DataKey::Escrow(escrow_id), &record);
+        // Issue #833: once the last open dispute is resolved, siblings that
+        // are still `Funded` must be releasable again, so the parent returns
+        // to `Funded` instead of staying stuck in `Disputed`.
+        record.status = match parent_status {
+            Some(status) => status,
+            None if sub_orders::any_disputed(&sub_orders::get(&env, escrow_id)) => {
+                EscrowStatus::Disputed
+            }
+            None => EscrowStatus::Funded,
+        };
+        Self::store_sub_order_parent(&env, escrow_id, &record);
+        Self::emit_sub_order_settled(&env, escrow_id, &order, &record, seller_net, fee, buyer_refund);
         Self::exit_release(&env);
         Ok(order)
     }
@@ -13429,6 +13549,49 @@ impl EscrowContract {
         }
     }
 
+    /// Splits and disburses accrued yield for a settled escrow using the
+    /// configured split (or the default 50/50 split) through `yield_splitter`.
+    fn disburse_configured_yield(
+        env: &Env,
+        record: &EscrowRecord,
+        accrued_yield: i128,
+    ) -> Result<YieldDistribution, EscrowError> {
+        let split_config: Option<YieldSplitConfig> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::EscrowYieldSplitConfig(record.escrow_id));
+        let merchant_share_bps = split_config
+            .map(|split| split.seller_yield_share_bps)
+            .unwrap_or(DEFAULT_MERCHANT_YIELD_SHARE_BPS);
+        let distribution = yield_splitter::compute_distribution(
+            record.escrow_id,
+            accrued_yield,
+            merchant_share_bps,
+        )?;
+        let token_client = soroban_sdk::token::Client::new(env, &record.token);
+        yield_splitter::disburse(
+            env,
+            &token_client,
+            &record.buyer,
+            &record.seller,
+            &distribution,
+        );
+        let held_seconds = env.ledger().timestamp().saturating_sub(record.created_at);
+        env.events().publish(
+            (symbol_short!("escrow"), symbol_short!("yield"), record.escrow_id),
+            EscrowYieldSplitAccruedEvent {
+                escrow_id: record.escrow_id,
+                seller: record.seller.clone(),
+                buyer: record.buyer.clone(),
+                total_yield: distribution.gross_yield,
+                seller_yield: distribution.merchant_yield_share,
+                buyer_yield: distribution.buyer_yield_share,
+                held_seconds,
+            },
+        );
+        Ok(distribution)
+    }
+
     fn release_block_reason(env: Env, record: &EscrowRecord) -> Option<Symbol> {
         match record.status {
             EscrowStatus::Funded => {
@@ -13468,6 +13631,9 @@ impl EscrowContract {
         shares: Vec<(Address, i128)>,
     ) -> Result<bool, EscrowError> {
         caller.require_auth();
+        if shares.is_empty() {
+            return Err(EscrowError::InvalidSplitSettlement);
+        }
         Self::enter_release(&env)?;
 
         let key = DataKey::Escrow(escrow_id);
@@ -13513,9 +13679,7 @@ impl EscrowContract {
 
         for (recipient, amount) in shares.iter() {
             let fee = Self::compute_fee_amount(&env, &record.seller, amount)?;
-            let net = amount - fee;
-
-            token_client.transfer(&env.current_contract_address(), &recipient, &net);
+            let net = amount.checked_sub(fee).ok_or(EscrowError::MathOverflow)?;
 
             total_fee = total_fee
                 .checked_add(fee)
@@ -13524,31 +13688,42 @@ impl EscrowContract {
                 .checked_add(amount)
                 .ok_or(EscrowError::MathOverflow)?;
             transfers.push_back((recipient, net));
-            total_fee += fee;
-            total_released += amount;
         }
 
-        record.released_amount += total_released;
         update_merchant_volume_and_tier(&env, &record.seller, total_released);
-        let new_remaining = record.amount - record.released_amount - record.refunded_amount;
-        record.released_amount = record
+        let new_released = record
             .released_amount
             .checked_add(total_released)
             .ok_or(EscrowError::MathOverflow)?;
-        let total_disbursed = record
-            .released_amount
+        let total_disbursed = new_released
             .checked_add(record.refunded_amount)
             .ok_or(EscrowError::MathOverflow)?;
         let new_remaining = record
             .amount
             .checked_sub(total_disbursed)
             .ok_or(EscrowError::MathOverflow)?;
+        let accrued_yield = if new_remaining == 0 {
+            let yield_config: Option<YieldConfig> = env
+                .storage()
+                .persistent()
+                .get(&DataKey::EscrowYieldConfig(escrow_id));
+            match yield_config.as_ref() {
+                Some(cfg) => Some(Self::compute_yield(&record, Some(cfg), &env)?.0),
+                None => None,
+            }
+        } else {
+            None
+        };
+        record.released_amount = new_released;
         if new_remaining == 0 {
             record.status = EscrowStatus::Released;
             Self::try_mint_purchase_receipt(&env, &mut record);
         }
         record.updated_at = env.ledger().timestamp();
         env.storage().persistent().set(&key, &record);
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_BUMP_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
 
         for (recipient, net) in transfers.iter() {
             token_client.transfer(&env.current_contract_address(), &recipient, &net);
@@ -13558,23 +13733,8 @@ impl EscrowContract {
         // #45: A split release that exhausts the escrow balance is a terminal
         // payout path, so it reports the yield accrued over the holding period
         // just like the other terminal payout paths.
-        if new_remaining == 0 {
-            let yield_config: Option<YieldConfig> = env
-                .storage()
-                .persistent()
-                .get(&DataKey::EscrowYieldConfig(escrow_id));
-            if let Some(cfg) = &yield_config {
-                let (yield_amount, held_seconds) = Self::compute_yield(&record, Some(cfg), &env)?;
-                env.events().publish(
-                    (symbol_short!("escrow"), symbol_short!("yield"), escrow_id),
-                    EscrowYieldAccruedEvent {
-                        escrow_id,
-                        seller: record.seller.clone(),
-                        yield_amount,
-                        held_seconds,
-                    },
-                );
-            }
+        if let Some(yield_amount) = accrued_yield {
+            Self::disburse_configured_yield(&env, &record, yield_amount)?;
         }
 
         env.events().publish(
@@ -14362,12 +14522,30 @@ impl EscrowContract {
     /// Record `amount` of yield realised by `pool` at the current ledger in
     /// the pro-rata accumulator. Funding and redemption keep each escrow's
     /// position in step with this pool state.
+    ///
+    /// Admin-only (#829): an arbitrary caller could otherwise inflate
+    /// `cumulative_yield_per_share`. The contract itself and pools isolated by
+    /// an emergency detach are rejected.
     pub fn sync_yield_checkpoint(
         env: Env,
+        caller: Address,
         pool: Address,
         amount: i128,
-    ) -> Result<YieldCheckpoint, CheckpointError> {
-        checkpoint::record_accrual(&env, &pool, amount)
+    ) -> Result<YieldCheckpoint, EscrowError> {
+        Self::require_admin(&env, &caller)?;
+        if pool == env.current_contract_address() {
+            return Err(EscrowError::InvalidAddress);
+        }
+        if blend_yield::is_pool_detached(&env, &pool) {
+            return Err(EscrowError::DefiPoolDetached);
+        }
+        checkpoint::record_accrual(&env, &pool, amount).map_err(|e| match e {
+            CheckpointError::InvalidAmount => EscrowError::InvalidAmount,
+            CheckpointError::MathOverflow => EscrowError::MathOverflow,
+            CheckpointError::LedgerRegression | CheckpointError::InsufficientShares => {
+                EscrowError::InvalidStatus
+            }
+        })
     }
 
     /// Current pro-rata yield accounting state of `pool`.
@@ -15738,6 +15916,33 @@ mod fee_tier_tests {
     }
 
     #[test]
+    fn governance_fee_tiers_apply_to_compute_fee_amount() {
+        let env = Env::default();
+        let (client, admin, buyer, seller, token, _) = setup(&env);
+        let token_client = TokenClient::new(&env, &token);
+        crate::admin_actions_test::approve(
+            &env,
+            &client,
+            &admin,
+            AdminAction::FeeTiers(soroban_sdk::vec![
+                &env,
+                FeeTierConfig {
+                    volume_threshold_stroops: 0,
+                    fee_basis_points: 100,
+                },
+            ]),
+        );
+
+        // The timelocked table is the canonical one read by fee computation.
+        assert_eq!(client.get_volume_fee_tiers(), soroban_sdk::vec![&env, tier(0, 100)]);
+        assert_eq!(client.get_effective_fee_bps(&seller), 100);
+
+        deposit_and_release(&env, &client, &buyer, &seller, &token, 1_000, 1);
+        // 100 bps of 1000 = 10 fee; seller nets 990.
+        assert_eq!(token_client.balance(&seller), 990);
+    }
+
+    #[test]
     fn merchant_below_first_threshold_pays_base_fee() {
         let env = Env::default();
         let (client, admin, buyer, seller, token, _) = setup(&env);
@@ -16867,6 +17072,28 @@ mod path_slippage_tests {
     }
 
     #[test]
+    fn unused_path_payment_source_is_refunded_to_the_buyer() {
+        let env = Env::default();
+        let f = setup(&env);
+        commit_bounds(&f, 500, 1_000);
+        // The route only consumes 800 of the 1_000 source ceiling.
+        f.router_client.set_input_skew(&8_000);
+        let route = f.direct_route(&env);
+
+        let result = f
+            .client
+            .execute_path_payment(&f.escrow_id, &f.buyer, &f.router, &route);
+        assert_eq!(result.input_amount, 800);
+
+        let record = f.client.get_escrow(&f.escrow_id);
+        assert_eq!(record.released_amount, 800);
+        assert_eq!(record.refunded_amount, 200);
+        assert_eq!(record.status, EscrowStatus::SettledWithPartialRefund);
+        assert_eq!(f.source_balance(&env, &f.buyer), 9_200);
+        assert_eq!(f.source_balance(&env, &f.contract_id), 0);
+    }
+
+    #[test]
     fn a_refunded_escrow_cannot_settle_a_path_payment() {
         let env = Env::default();
         let f = setup(&env);
@@ -17130,6 +17357,42 @@ mod path_slippage_tests {
             EscrowStatus::Funded
         );
     }
+
+    /// Issue #830: a router that inflates `output_amount` must not be able to
+    /// pay the seller out of destination tokens held for other escrows.
+    #[test]
+    fn a_lying_router_cannot_drain_other_escrows_destination_tokens() {
+        let env = Env::default();
+        let f = setup(&env);
+        commit_bounds(&f, 950, 1_000);
+        let route = f.direct_route(&env);
+        // Destination tokens the contract already custodies for other escrows.
+        StellarAssetClient::new(&env, &f.dest).mint(&f.contract_id, &5_000);
+
+        // Reports 1_000 but delivers only 500: below the committed minimum.
+        f.router_client.set_output_factor(&5_000);
+        assert_eq!(
+            f.client
+                .try_execute_path_payment(&f.escrow_id, &f.buyer, &f.router, &route),
+            Err(Ok(EscrowError::SlippageExceeded))
+        );
+
+        // Reports 1_000 but delivers 970: within bounds, yet a lie.
+        f.router_client.set_output_factor(&9_700);
+        assert_eq!(
+            f.client
+                .try_execute_path_payment(&f.escrow_id, &f.buyer, &f.router, &route),
+            Err(Ok(EscrowError::PathExecutionFailed))
+        );
+
+        assert_eq!(f.dest_balance(&env, &f.contract_id), 5_000);
+        assert_eq!(f.dest_balance(&env, &f.seller), 0);
+        assert_eq!(f.source_balance(&env, &f.contract_id), 1_000);
+        assert_eq!(
+            f.client.get_escrow(&f.escrow_id).status,
+            EscrowStatus::Funded
+        );
+    }
 }
 
 #[cfg(test)]
@@ -17155,6 +17418,8 @@ mod value_conservation_tests {
             treasury,
             min_amount: 1,
             max_amount: 1_000_000_000,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);
@@ -17324,6 +17589,8 @@ mod sub_order_resolution_tests {
             treasury,
             min_amount: 1,
             max_amount: 1_000_000_000,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);
@@ -17518,6 +17785,8 @@ mod multi_oracle_tests {
             treasury,
             min_amount: 1,
             max_amount: 1_000_000_000,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);
@@ -17660,10 +17929,6 @@ mod multi_oracle_tests {
 mod integration_tests;
 #[cfg(all(test, feature = "full_suite"))]
 mod test;
-
-/// Unit-test sub-modules for the escrow contract (issue #536).
-#[cfg(test)]
-mod tests;
 
 #[cfg(test)]
 mod dual_control_timeout_tests {
@@ -18695,6 +18960,7 @@ mod archival_tests {
 #[cfg(test)]
 mod error_code_allocation_tests {
     use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger as _};
     const ALLOCATED_RANGES: [(u32, u32); 5] = [
         (400, 999),
         (1_000, 1_999),
@@ -18848,7 +19114,7 @@ mod error_code_allocation_tests {
         );
 
         // Release the escrow to make it terminal
-        client.release(&escrow_id, &seller);
+        client.release(&escrow_id, &buyer, &seller);
 
         // Cannot propose rescue for released escrow
         let result = client.try_propose_emergency_rescue(
@@ -19685,38 +19951,86 @@ mod min_fee_floor_tests {
     }
 
     #[test]
+    fn split_release_pays_each_recipient_exactly_once() {
+        let env = Env::default();
+        let fx = setup(&env, FEE_BPS, 1_000_000);
+        let escrow_id = fx.fund(&env, 100_000, 41);
+        let r1 = Address::generate(&env);
+        let r2 = Address::generate(&env);
+
+        let shares = soroban_sdk::vec![&env, (r1.clone(), 40_000i128), (r2.clone(), 60_000i128)];
+        assert!(fx.client.split_release(&escrow_id, &fx.buyer, &shares));
+
+        // 2.5% of each share is withheld as the platform fee, once.
+        assert_eq!(fx.balance(&r1), 39_000);
+        assert_eq!(fx.balance(&r2), 58_500);
+        assert_eq!(fx.balance(&fx.treasury), 2_500);
+        assert_eq!(fx.balance(&fx.client.address), 0);
+
+        let record = fx.client.get_escrow(&escrow_id);
+        assert_eq!(record.released_amount, 100_000);
+        assert_eq!(record.status, EscrowStatus::Released);
+    }
+
+    #[test]
+    fn split_release_rejects_empty_shares() {
+        let env = Env::default();
+        let fx = setup(&env, FEE_BPS, 1_000_000);
+        let escrow_id = fx.fund(&env, 100_000, 42);
+        let shares: Vec<(Address, i128)> = Vec::new(&env);
+        assert_eq!(
+            fx.client.try_split_release(&escrow_id, &fx.buyer, &shares),
+            Err(Ok(EscrowError::InvalidSplitSettlement))
+        );
+        assert_eq!(fx.client.get_escrow(&escrow_id).released_amount, 0);
+    }
+
+    #[test]
+    fn multi_treasury_fee_is_charged_once_per_share() {
+        let env = Env::default();
+        let fx = setup(&env, FEE_BPS, 1_000_000);
+        let t1 = Address::generate(&env);
+        let t2 = Address::generate(&env);
+        let dist = soroban_sdk::vec![
+            &env,
+            TreasuryShare { treasury: t1.clone(), bps: 100 },
+            TreasuryShare { treasury: t2.clone(), bps: 150 },
+        ];
+        admin_actions_test::approve(&env, &fx.client, &fx.admin, AdminAction::FeeDistribution(dist));
+
+        let escrow_id = fx.fund(&env, 100_000, 43);
+        let recipient = Address::generate(&env);
+        let shares = soroban_sdk::vec![&env, (recipient.clone(), 100_000i128)];
+        fx.client.split_release(&escrow_id, &fx.buyer, &shares);
+
+        // 100 + 150 bps of 100_000 = 2_500, not the doubled 5_000.
+        assert_eq!(fx.balance(&t1) + fx.balance(&t2), 2_500);
+        assert_eq!(fx.balance(&recipient), 97_500);
+    }
+
+    #[test]
+    fn set_min_fee_stroops_governs_the_fee_floor() {
+        let env = Env::default();
+        let fx = setup(&env, FEE_BPS, 1_000_000);
+        fx.client.set_min_fee_stroops(&fx.admin, &500);
+
+        let escrow_id = fx.fund(&env, 1_000, 44);
+        let recipient = Address::generate(&env);
+        let shares = soroban_sdk::vec![&env, (recipient.clone(), 1_000i128)];
+        fx.client.split_release(&escrow_id, &fx.buyer, &shares);
+
+        // Pro-rata fee is 25 stroops; the admin floor of 500 must apply.
+        assert_eq!(fx.balance(&fx.treasury), 500);
+        assert_eq!(fx.balance(&recipient), 500);
+    }
+
+    #[test]
     fn micro_amount_pays_the_floor_instead_of_zero() {
         // 10 * 250 / 10_000 truncates to 0, which is what the attack relied on.
         assert_eq!(calculate_fee_with_minimum(10, FEE_BPS, 0), Ok(0));
         assert_eq!(
             calculate_fee_with_minimum(10, FEE_BPS, DEFAULT_MIN_FEE_STROOPS),
             Ok(1)
-        );
-    }
-
-    #[test]
-    fn no_receipt_is_attempted_when_no_minter_is_configured() {
-        let env = Env::default();
-        let fx = setup(&env);
-        let client = EscrowContractClient::new(&env, &fx.client_id);
-
-        let escrow_id = deposit_escrow(&env, &client, &fx, 3);
-        client.release(&escrow_id, &fx.buyer, &fx.seller);
-
-        let escrow = client.get_escrow(&escrow_id);
-        assert_eq!(escrow.status, EscrowStatus::Released);
-        assert_eq!(escrow.receipt_token_id, None);
-    }
-
-    #[test]
-    fn get_purchase_receipt_token_id_not_found() {
-        let env = Env::default();
-        let fx = setup(&env);
-        let client = EscrowContractClient::new(&env, &fx.client_id);
-
-        assert_eq!(
-            client.try_get_purchase_receipt_token_id(&999u64),
-            Err(Ok(EscrowError::NotFound))
         );
     }
 
@@ -19729,33 +20043,6 @@ mod min_fee_floor_tests {
         assert_eq!(
             calculate_fee_with_minimum(1_000_000, FEE_BPS, 0),
             Ok(25_000)
-        );
-    }
-
-    #[test]
-    fn set_receipt_minter_contract_requires_admin() {
-        let env = Env::default();
-        let fx = setup(&env);
-        let client = EscrowContractClient::new(&env, &fx.client_id);
-
-        let not_admin = Address::generate(&env);
-        let minter = Address::generate(&env);
-        assert_eq!(
-            client.try_set_receipt_minter_contract(&not_admin, &minter),
-            Err(Ok(EscrowError::Unauthorized))
-        );
-    }
-
-    #[test]
-    fn set_receipt_minter_contract_rejects_zero_address() {
-        let env = Env::default();
-        let fx = setup(&env);
-        let client = EscrowContractClient::new(&env, &fx.client_id);
-
-        let zero = Address::from_str(&env, ZERO_CONTRACT_STRKEY);
-        assert_eq!(
-            client.try_set_receipt_minter_contract(&fx.admin, &zero),
-            Err(Ok(EscrowError::InvalidAddress))
         );
     }
 
@@ -20029,6 +20316,8 @@ mod upgrade_proposal_tests {
             treasury: Address::generate(&env),
             min_amount: 1,
             max_amount: 1_000,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(&env, &contract_id);
@@ -20064,6 +20353,8 @@ mod lending_pool_delegation_tests {
             treasury: treasury.clone(),
             min_amount: 1i128,
             max_amount: 100_000i128,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);
@@ -20239,6 +20530,8 @@ mod settled_archival_tests {
             treasury,
             min_amount: 1i128,
             max_amount: 1_000_000i128,
+            min_fee_floor_stroops: DEFAULT_MIN_FEE_STROOPS,
+            max_fee_ceiling_stroops: 0,
         };
         let contract_id = env.register(EscrowContract, (config,));
         let client = EscrowContractClient::new(env, &contract_id);
