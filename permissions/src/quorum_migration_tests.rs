@@ -409,9 +409,7 @@ fn new_quorum_governs_spends_after_migration() {
 #[test]
 fn raised_threshold_governs_in_flight_spend_proposal() {
     let f = Fixture::new(2);
-    let id = f
-        .client()
-        .propose_spend(&f.delegate, &f.merchant, &100i128);
+    let id = f.client().propose_spend(&f.delegate, &f.merchant, &100i128);
     f.client().approve_spend_proposal(&id, &f.owner(1));
 
     let mut p = f.proposal(3, &[0, 1, 2, 3, 4]);
@@ -432,9 +430,7 @@ fn raised_threshold_governs_in_flight_spend_proposal() {
 #[test]
 fn removed_owner_approval_does_not_count_after_migration() {
     let f = Fixture::new(2);
-    let id = f
-        .client()
-        .propose_spend(&f.delegate, &f.merchant, &100i128);
+    let id = f.client().propose_spend(&f.delegate, &f.merchant, &100i128);
     f.client().approve_spend_proposal(&id, &f.owner(4));
 
     // Drop owner 4 while keeping a 2-of-4 quorum.

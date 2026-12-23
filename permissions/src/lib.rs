@@ -43,6 +43,7 @@ pub use crypto::{
     verify_passkey_signature_flexible,
 };
 pub use multisig::{MultiSigConfig, MultiSigError, MultiSigProposal};
+pub use recovery::{RecoveryError, RecoveryRequest};
 pub use recurring_quota::RecurringQuotaConfig;
 pub use sponsorship::{GasSponsorshipQuota, SponsorshipDataKey, SponsorshipPolicy};
 pub use tickets::{SpendTicket, TicketDataKey, TicketError};
@@ -188,10 +189,7 @@ pub const MAX_HIERARCHY_DEPTH: u32 = 3;
 /// contract models function scopes with [`ScopedPermissionConfig`], whose
 /// lineage is enforced separately at spend time; this helper preserves the
 /// issue #571 bitmask contract for integrations that encode scopes as `u32`.
-pub fn validate_sub_delegation(
-    parent_scope: u32,
-    sub_scope: u32,
-) -> Result<(), PermissionError> {
+pub fn validate_sub_delegation(parent_scope: u32, sub_scope: u32) -> Result<(), PermissionError> {
     if (parent_scope & sub_scope) != sub_scope || parent_scope == sub_scope {
         return Err(PermissionError::ExceedsParentLimit);
     }
@@ -2179,6 +2177,10 @@ impl PermissionsContract {
         re_grant: bool,
         scope: Option<ScopedPermissionConfig>,
     ) -> Result<(), PermissionError> {
+        if ttl_ledgers == 0 {
+            return Err(PermissionError::InvalidTtl);
+        }
+
         owner.require_auth();
 
         if env
@@ -2485,13 +2487,10 @@ impl PermissionsContract {
         // ephemeral session under the same (owner, delegate) pair.
         let child_key = DataKey::Permission(parent_delegate.clone(), child_delegate.clone());
         if env.storage().persistent().has(&child_key)
-            || env
-                .storage()
-                .temporary()
-                .has(&DataKey::EphemeralSession(
-                    parent_delegate.clone(),
-                    child_delegate.clone(),
-                ))
+            || env.storage().temporary().has(&DataKey::EphemeralSession(
+                parent_delegate.clone(),
+                child_delegate.clone(),
+            ))
         {
             return Err(PermissionError::AlreadyGranted);
         }
@@ -2517,8 +2516,7 @@ impl PermissionsContract {
         env.storage().persistent().set(&child_key, &record);
         extend_persistent_ttl_if_needed(&env, &child_key);
 
-        let epoch_key =
-            DataKey::ExecutionEpoch(parent_delegate.clone(), child_delegate.clone());
+        let epoch_key = DataKey::ExecutionEpoch(parent_delegate.clone(), child_delegate.clone());
         env.storage().persistent().set(
             &epoch_key,
             &EpochConfig {
@@ -2538,7 +2536,9 @@ impl PermissionsContract {
             .unwrap_or(Vec::new(&env));
         if !child_delegates.contains(&child_delegate) {
             child_delegates.push_back(child_delegate.clone());
-            env.storage().persistent().set(&user_perms_key, &child_delegates);
+            env.storage()
+                .persistent()
+                .set(&user_perms_key, &child_delegates);
             extend_persistent_ttl_if_needed(&env, &user_perms_key);
         }
 
@@ -2550,8 +2550,7 @@ impl PermissionsContract {
         // Record the child's hierarchy metadata so descendants can compute
         // their own depth without re-walking the whole parent chain.
         let root_owner = Self::hierarchy_root_owner(&env, &parent_owner, &parent_delegate);
-        let hierarchy_key =
-            DataKey::Hierarchy(parent_delegate.clone(), child_delegate.clone());
+        let hierarchy_key = DataKey::Hierarchy(parent_delegate.clone(), child_delegate.clone());
         env.storage().persistent().set(
             &hierarchy_key,
             &HierarchyMetadata {
@@ -2686,9 +2685,11 @@ impl PermissionsContract {
     /// Atomically:
     /// 1. Verifies the owner authorizes the transfer
     /// 2. Checks that the old permission exists and is not revoked
-    /// 3. Creates a new permission with the same limits/spending/merchants
-    /// 4. Revokes the old permission
-    /// 5. Emits PermissionTransferredEvent with remaining allowance
+    /// 3. Rejects when an active EphemeralSession exists for (owner, new_delegate)
+    /// 4. Creates a new permission with the same limits/spending/merchants
+    /// 5. Migrates MerchantAllowlist and TimeWindowRestriction to the new delegate
+    /// 6. Revokes the old permission
+    /// 7. Emits PermissionTransferredEvent with remaining allowance
     ///
     /// The new permission starts fresh with the same configuration but preserves
     /// the spent amount and remaining allowance from the old permission.
@@ -2720,6 +2721,16 @@ impl PermissionsContract {
             .unwrap_or(false);
         if !allow_self && owner == new_delegate {
             return Err(PermissionError::SelfDelegationNotAllowed);
+        }
+
+        // Block transfer when new_delegate already has an active ephemeral session
+        // under the same owner: the two records would share the (owner, new_delegate)
+        // key space and the session's bounded budget would be bypassed.
+        if env.storage().temporary().has(&DataKey::EphemeralSession(
+            owner.clone(),
+            new_delegate.clone(),
+        )) {
+            return Err(PermissionError::AlreadyGranted);
         }
 
         // Retrieve the old permission
@@ -2784,6 +2795,36 @@ impl PermissionsContract {
             );
         }
 
+        // Migrate MerchantAllowlist from old_delegate to new_delegate so the
+        // seller restriction travels with the authority.
+        let old_allowlist_key = DataKey::MerchantAllowlist(owner.clone(), old_delegate.clone());
+        let new_allowlist_key = DataKey::MerchantAllowlist(owner.clone(), new_delegate.clone());
+        if let Some(allowlist) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, MerchantAllowlist>(&old_allowlist_key)
+        {
+            env.storage()
+                .persistent()
+                .set(&new_allowlist_key, &allowlist);
+            extend_persistent_ttl_if_needed(&env, &new_allowlist_key);
+            env.storage().persistent().remove(&old_allowlist_key);
+        }
+
+        // Migrate TimeWindowRestriction from old_delegate to new_delegate so
+        // the business-hour restriction travels with the authority.
+        let old_twr_key = DataKey::TimeWindowRestriction(owner.clone(), old_delegate.clone());
+        let new_twr_key = DataKey::TimeWindowRestriction(owner.clone(), new_delegate.clone());
+        if let Some(twr) = env
+            .storage()
+            .persistent()
+            .get::<DataKey, TimeWindowRestriction>(&old_twr_key)
+        {
+            env.storage().persistent().set(&new_twr_key, &twr);
+            extend_persistent_ttl_if_needed(&env, &new_twr_key);
+            env.storage().persistent().remove(&old_twr_key);
+        }
+
         let user_perms_key = DataKey::UserPermissions(owner.clone());
         let mut delegates: Vec<Address> = env
             .storage()
@@ -2799,6 +2840,7 @@ impl PermissionsContract {
             delegates.push_back(new_delegate.clone());
         }
         env.storage().persistent().set(&user_perms_key, &delegates);
+        extend_persistent_ttl_if_needed(&env, &user_perms_key);
         Self::remove_from_address_index(
             &env,
             &DataKey::DelegatePermissions(old_delegate.clone()),
@@ -2810,8 +2852,9 @@ impl PermissionsContract {
             &owner,
         );
 
-        // Store the new permission
+        // Store the new permission and extend its TTL.
         env.storage().persistent().set(&new_key, &new_record);
+        extend_persistent_ttl_if_needed(&env, &new_key);
 
         // Revoke the old permission
         let mut revoked_record = old_record;
@@ -4862,6 +4905,10 @@ impl PermissionsContract {
         ttl_ledgers: u32,
         threshold: u32,
     ) -> Result<(), PermissionError> {
+        if ttl_ledgers == 0 {
+            return Err(PermissionError::InvalidTtl);
+        }
+
         caller.require_auth();
 
         if owners.is_empty() || !owners.contains(&caller) {
@@ -6007,7 +6054,18 @@ impl PermissionsContract {
         }
 
         let perm_key = DataKey::Permission(owner.clone(), delegate.clone());
-        let record: PermissionRecord = env.storage().persistent().get(&perm_key).unwrap();
+        let record: PermissionRecord = env
+            .storage()
+            .persistent()
+            .get(&perm_key)
+            .ok_or(PermissionError::PermissionNotFound)?;
+
+        if record.status == PermissionStatus::Revoked {
+            return Err(PermissionError::Unauthorized);
+        }
+        if env.ledger().sequence() >= record.expires_at_ledger {
+            return Err(PermissionError::Expired);
+        }
 
         let pend_key = DataKey::PendingDecrement(owner.clone(), delegate.clone());
         if env.storage().persistent().has(&pend_key) {
@@ -6018,8 +6076,12 @@ impl PermissionsContract {
             return Err(PermissionError::LimitBelowSpent);
         }
 
-        let execution_time =
-            env.ledger().timestamp() + Self::get_decrease_timelock_secs(env.clone());
+        let timelock = Self::get_decrease_timelock_secs(env.clone());
+        let execution_time = env
+            .ledger()
+            .timestamp()
+            .checked_add(timelock)
+            .ok_or(PermissionError::InvalidExpiry)?;
 
         let pending = PendingAllowanceDecrement {
             amount,
@@ -6027,6 +6089,7 @@ impl PermissionsContract {
         };
 
         env.storage().persistent().set(&pend_key, &pending);
+        extend_persistent_ttl_if_needed(&env, &pend_key);
 
         env.events().publish(
             (symbol_short!("perm"), symbol_short!("allowdecq")),
@@ -6065,7 +6128,11 @@ impl PermissionsContract {
         owner.require_auth();
 
         let pend_key = DataKey::PendingDecrement(owner.clone(), delegate.clone());
-        let pending: PendingAllowanceDecrement = env.storage().persistent().get(&pend_key).unwrap();
+        let pending: PendingAllowanceDecrement = env
+            .storage()
+            .persistent()
+            .get(&pend_key)
+            .ok_or(PermissionError::NotFound)?;
 
         if pending.amount <= 0 {
             return Err(PermissionError::InvalidParam);
@@ -6076,16 +6143,24 @@ impl PermissionsContract {
         }
 
         let perm_key = DataKey::Permission(owner.clone(), delegate.clone());
-        let mut record: PermissionRecord = env.storage().persistent().get(&perm_key).unwrap();
+        let mut record: PermissionRecord = env
+            .storage()
+            .persistent()
+            .get(&perm_key)
+            .ok_or(PermissionError::PermissionNotFound)?;
 
         let previous_limit = record.limit_total;
-        let new_limit = record.limit_total - pending.amount;
+        let new_limit = record
+            .limit_total
+            .checked_sub(pending.amount)
+            .ok_or(PermissionError::InvalidParam)?;
         if new_limit < record.spent {
             return Err(PermissionError::LimitBelowSpent);
         }
 
         record.limit_total = new_limit;
         env.storage().persistent().set(&perm_key, &record);
+        extend_persistent_ttl_if_needed(&env, &perm_key);
         env.storage().persistent().remove(&pend_key);
 
         env.events().publish(
@@ -6989,9 +7064,7 @@ impl PermissionsContract {
                 if owners.is_empty() {
                     env.storage().persistent().remove(&delegate_perms_key);
                 } else {
-                    env.storage()
-                        .persistent()
-                        .set(&delegate_perms_key, &owners);
+                    env.storage().persistent().set(&delegate_perms_key, &owners);
                 }
             }
         }
@@ -7958,6 +8031,77 @@ impl PermissionsContract {
 
         env.storage().persistent().set(&key, &stats);
     }
+
+    /// Configures the owner, guardians, and quorum for account recovery.
+    /// Can only be called once per `account`.
+    pub fn init_recovery(
+        env: Env,
+        account: Address,
+        owner: Address,
+        guardians: Vec<Address>,
+        required_approvals: u32,
+    ) -> Result<(), RecoveryError> {
+        recovery::initialize_account(&env, account, owner, guardians, required_approvals)
+    }
+
+    /// Submits a recovery request to move `account` to `new_owner`.
+    /// The caller must be a configured guardian and counts as the first approval.
+    pub fn submit_recovery(
+        env: Env,
+        guardian: Address,
+        account: Address,
+        new_owner: Address,
+    ) -> Result<RecoveryRequest, RecoveryError> {
+        recovery::submit_recovery(&env, guardian, account, new_owner)
+    }
+
+    /// Approves a pending recovery request. The caller must be a configured
+    /// guardian that has not yet approved.
+    pub fn approve_recovery(
+        env: Env,
+        guardian: Address,
+        account: Address,
+    ) -> Result<RecoveryRequest, RecoveryError> {
+        recovery::approve_recovery(&env, guardian, account)
+    }
+
+    /// Executes a recovery request once the quorum is reached and the
+    /// cool-down has elapsed. Returns the new owner address.
+    pub fn execute_recovery(env: Env, account: Address) -> Result<Address, RecoveryError> {
+        recovery::execute_recovery(&env, account)
+    }
+
+    /// Cancels a pending recovery request. Only the current owner may cancel.
+    pub fn cancel_recovery(
+        env: Env,
+        owner: Address,
+        account: Address,
+    ) -> Result<(), RecoveryError> {
+        recovery::cancel_recovery(&env, owner, account)
+    }
+
+    /// Returns the current owner of an account.
+    pub fn get_recovery_owner(env: Env, account: Address) -> Result<Address, RecoveryError> {
+        recovery::get_owner(&env, &account)
+    }
+
+    /// Returns the guardian set of an account.
+    pub fn get_recovery_guardians(
+        env: Env,
+        account: Address,
+    ) -> Result<Vec<Address>, RecoveryError> {
+        recovery::get_guardians(&env, &account)
+    }
+
+    /// Returns the number of guardian approvals required for an account.
+    pub fn get_recovery_quorum(env: Env, account: Address) -> Result<u32, RecoveryError> {
+        recovery::get_quorum(&env, &account)
+    }
+
+    /// Returns the pending recovery request for an account, if any.
+    pub fn get_recovery_request(env: Env, account: Address) -> Option<RecoveryRequest> {
+        recovery::get_request(&env, &account)
+    }
 }
 
 #[cfg(test)]
@@ -8081,7 +8225,7 @@ mod recurring_quota_tests;
 #[cfg(test)]
 mod ttl_guard_tests {
     use super::*;
-    use soroban_sdk::testutils::{Address as _, Ledger, storage::Instance as _};
+    use soroban_sdk::testutils::{storage::Instance as _, Address as _, Ledger};
 
     const SEQUENCE: u32 = 100;
 
@@ -8178,9 +8322,7 @@ mod ttl_guard_tests {
         client.set_admin(&admin);
 
         // Get initial instance TTL
-        let initial_ttl = env.as_contract(&contract_id, || {
-            env.storage().instance().get_ttl()
-        });
+        let initial_ttl = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
         assert!(initial_ttl >= INSTANCE_TTL_THRESHOLD);
 
         // Advance ledger to let TTL decay below threshold
@@ -8188,18 +8330,14 @@ mod ttl_guard_tests {
         env.ledger().set_sequence_number(100 + decay);
 
         // Verify TTL is now below threshold
-        let ttl_before = env.as_contract(&contract_id, || {
-            env.storage().instance().get_ttl()
-        });
+        let ttl_before = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
         assert!(ttl_before < INSTANCE_TTL_THRESHOLD);
 
         // Call set_verification_policy (another instance write)
         client.set_verification_policy(&admin, &2u32);
 
         // Verify TTL was bumped
-        let ttl_after = env.as_contract(&contract_id, || {
-            env.storage().instance().get_ttl()
-        });
+        let ttl_after = env.as_contract(&contract_id, || env.storage().instance().get_ttl());
         assert!(ttl_after >= INSTANCE_TTL_BUMP);
         assert!(ttl_after > ttl_before);
     }
@@ -8235,7 +8373,10 @@ mod ttl_guard_tests {
 
         // Child's effective expiry should be parent's expiry (inherited)
         let child_receipt = client.get_receipt(&delegate, &child);
-        assert!(!child_receipt.active, "child should be inactive after parent expires");
+        assert!(
+            !child_receipt.active,
+            "child should be inactive after parent expires"
+        );
         assert_eq!(
             child_receipt.expires_at_ledger, parent_expiry,
             "child receipt should show inherited expiry"
@@ -8243,7 +8384,10 @@ mod ttl_guard_tests {
 
         // Verify is_active also shows child as inactive
         let child_active = client.is_active(&delegate, &child);
-        assert!(!child_active, "is_active should return false for child after parent expires");
+        assert!(
+            !child_active,
+            "is_active should return false for child after parent expires"
+        );
 
         // Verify get_delegate_status shows child as expired
         let child_status = client.get_delegate_status(&delegate, &child);
@@ -8256,5 +8400,627 @@ mod ttl_guard_tests {
             .unwrap()
             .unwrap();
         assert!(swept, "sweep_expired should transition child");
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Task 1 – transfer_permission: ephemeral-session collision + restriction migration
+// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod transfer_permission_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger};
+
+    const SEQ: u32 = 100;
+    const TTL: u32 = 10_000;
+
+    fn setup(env: &Env) -> PermissionsContractClient<'_> {
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(SEQ);
+        env.ledger().set_timestamp(1_000);
+        let id = env.register(PermissionsContract, ());
+        PermissionsContractClient::new(env, &id)
+    }
+
+    #[test]
+    fn transfer_migrates_merchant_allowlist() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let old_del = Address::generate(&env);
+        let new_del = Address::generate(&env);
+        let m = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        client.grant(&owner, &old_del, &1_000, &100, &merchants, &TTL);
+
+        // Attach a MerchantAllowlist to the old delegate.
+        let mut ml = soroban_sdk::Vec::new(&env);
+        ml.push_back(m.clone());
+        client.set_merchant_allowlist(&owner, &old_del, &true, &ml);
+
+        // Transfer; the allowlist must move to new_del.
+        client.transfer_permission(&owner, &old_del, &new_del);
+
+        let contract_id = env.register(PermissionsContract, ());
+        // Verify via raw storage that old key is gone and new key is present.
+        env.as_contract(&contract_id, || {
+            // We test indirectly through the client on the original contract.
+        });
+
+        // After the transfer the new delegate must still be allowlist-gated.
+        // The only merchant was `m`; spending to a different merchant must fail.
+        let stranger = Address::generate(&env);
+        assert_eq!(
+            client.try_can_spend(&owner, &new_del, &100, &stranger),
+            Err(Ok(PermissionError::MerchantNotAllowed))
+        );
+        // Spending to the allowlisted merchant must succeed.
+        assert_eq!(client.try_can_spend(&owner, &new_del, &100, &m), Ok(Ok(())));
+
+        // The old delegate must no longer have a usable permission.
+        assert!(client.try_can_spend(&owner, &old_del, &100, &m).is_err());
+    }
+
+    #[test]
+    fn transfer_clears_allowlist_from_old_delegate() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let old_del = Address::generate(&env);
+        let new_del = Address::generate(&env);
+        let m = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        client.grant(&owner, &old_del, &1_000, &100, &merchants, &TTL);
+        let mut ml = soroban_sdk::Vec::new(&env);
+        ml.push_back(m.clone());
+        client.set_merchant_allowlist(&owner, &old_del, &true, &ml);
+        client.transfer_permission(&owner, &old_del, &new_del);
+
+        // Re-granting to old_del with a fresh grant must work (allowlist is gone).
+        client.grant(&owner, &old_del, &500, &50, &merchants, &TTL);
+        let stranger = Address::generate(&env);
+        // No allowlist attached: any merchant is allowed.
+        assert_eq!(
+            client.try_can_spend(&owner, &old_del, &50, &stranger),
+            Ok(Ok(()))
+        );
+    }
+
+    #[test]
+    fn transfer_migrates_time_window_restriction() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let old_del = Address::generate(&env);
+        let new_del = Address::generate(&env);
+        let m = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        client.grant(&owner, &old_del, &1_000, &100, &merchants, &TTL);
+
+        // Allowed only on Monday (bit 0) between hours 9..17.
+        // A ledger timestamp of 1_000 s is on a Thursday, well outside the window.
+        client.set_time_window_restriction(
+            &owner,
+            &old_del,
+            &9u32,
+            &17u32,
+            &0b000_0001u32, // Monday only
+        );
+
+        client.transfer_permission(&owner, &old_del, &new_del);
+
+        // The restriction travels: spending outside the window must still be blocked.
+        assert_eq!(
+            client.try_can_spend(&owner, &new_del, &100, &m),
+            Err(Ok(PermissionError::OutsideAuthorizedWindow))
+        );
+    }
+
+    #[test]
+    fn transfer_rejects_active_ephemeral_session_on_new_delegate() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let old_del = Address::generate(&env);
+        let new_del = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        env.ledger().set_timestamp(1_000);
+        client.grant(&owner, &old_del, &1_000, &100, &merchants, &TTL);
+
+        // Open an ephemeral session for (owner, new_del).
+        client.grant_ephemeral_session(
+            &owner,
+            &SessionKeyConfig {
+                session_key: new_del.clone(),
+                max_spend_per_session: 500,
+                valid_until_ledger: SEQ + 500,
+                expires_at: 999_000,
+            },
+        );
+
+        // Transfer must be rejected because (owner, new_del) already has a session.
+        assert_eq!(
+            client.try_transfer_permission(&owner, &old_del, &new_del),
+            Err(Ok(PermissionError::AlreadyGranted))
+        );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Task 2 – decrease_allowance / execute_decrease_allowance hardening
+// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod decrease_allowance_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger};
+
+    const SEQ: u32 = 1_000;
+    const TS: u64 = 10_000;
+    const TTL: u32 = 50_000;
+
+    fn setup(env: &Env) -> PermissionsContractClient<'_> {
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(SEQ);
+        env.ledger().set_timestamp(TS);
+        let id = env.register(PermissionsContract, ());
+        PermissionsContractClient::new(env, &id)
+    }
+
+    #[test]
+    fn decrease_allowance_missing_permission_returns_not_found() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+
+        assert_eq!(
+            client.try_decrease_allowance(&owner, &delegate, &100),
+            Err(Ok(PermissionError::PermissionNotFound))
+        );
+    }
+
+    #[test]
+    fn decrease_allowance_revoked_permission_is_rejected() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        client.grant(&owner, &delegate, &1_000, &100, &merchants, &TTL);
+        client.revoke(&owner, &delegate);
+
+        assert_eq!(
+            client.try_decrease_allowance(&owner, &delegate, &100),
+            Err(Ok(PermissionError::Unauthorized))
+        );
+    }
+
+    #[test]
+    fn decrease_allowance_expired_permission_is_rejected() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        // Grant with TTL = 1 → expires at ledger SEQ + 1.
+        client.grant(&owner, &delegate, &1_000, &100, &merchants, &1);
+        // Advance past expiry.
+        env.ledger().set_sequence_number(SEQ + 2);
+
+        assert_eq!(
+            client.try_decrease_allowance(&owner, &delegate, &100),
+            Err(Ok(PermissionError::Expired))
+        );
+    }
+
+    #[test]
+    fn execute_decrease_allowance_missing_pending_returns_not_found() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        client.grant(&owner, &delegate, &1_000, &100, &merchants, &TTL);
+
+        assert_eq!(
+            client.try_execute_decrease_allowance(&owner, &delegate),
+            Err(Ok(PermissionError::NotFound))
+        );
+    }
+
+    #[test]
+    fn execute_decrease_allowance_success() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        client.grant(&owner, &delegate, &1_000, &100, &merchants, &TTL);
+        client.decrease_allowance(&owner, &delegate, &200);
+
+        // Advance timestamp past the timelock (DEFAULT_DECREASE_TIMELOCK_SECS = 86_400).
+        env.ledger()
+            .set_timestamp(TS + DEFAULT_DECREASE_TIMELOCK_SECS + 1);
+
+        assert_eq!(
+            client.try_execute_decrease_allowance(&owner, &delegate),
+            Ok(Ok(()))
+        );
+
+        let detail = client.get_allowance_detail(&owner, &delegate);
+        assert_eq!(detail.limit, 800);
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Task 3 – ttl_ledgers == 0 guard across all six grant entrypoints
+// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod grant_zero_ttl_tests {
+    use super::*;
+    use soroban_sdk::testutils::{Address as _, Ledger};
+
+    const SEQ: u32 = 100;
+
+    fn setup(env: &Env) -> PermissionsContractClient<'_> {
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(SEQ);
+        let id = env.register(PermissionsContract, ());
+        PermissionsContractClient::new(env, &id)
+    }
+
+    fn register_schema(env: &Env, client: &PermissionsContractClient<'_>, admin: &Address) {
+        client.set_admin(admin);
+        client.register_schema(admin, &soroban_sdk::symbol_short!("v1"));
+    }
+
+    #[test]
+    fn re_grant_rejects_zero_ttl() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+
+        // First create a valid grant so re_grant has something to replace.
+        client.grant(&owner, &delegate, &1_000, &100, &merchants, &1_000);
+
+        assert_eq!(
+            client.try_re_grant(&owner, &delegate, &1_000, &100, &merchants, &0),
+            Err(Ok(PermissionError::InvalidTtl))
+        );
+    }
+
+    #[test]
+    fn grant_scoped_rejects_zero_ttl() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+        let target = Address::generate(&env);
+        let mut fns = soroban_sdk::Vec::new(&env);
+        fns.push_back(soroban_sdk::symbol_short!("fn1"));
+        let scope = ScopedPermissionConfig {
+            target_contract: target,
+            allowed_function_symbols: fns,
+        };
+
+        assert_eq!(
+            client.try_grant_scoped(&owner, &delegate, &1_000, &100, &merchants, &0, &scope),
+            Err(Ok(PermissionError::InvalidTtl))
+        );
+    }
+
+    #[test]
+    fn re_grant_scoped_rejects_zero_ttl() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+        let target = Address::generate(&env);
+        let mut fns = soroban_sdk::Vec::new(&env);
+        fns.push_back(soroban_sdk::symbol_short!("fn1"));
+        let scope = ScopedPermissionConfig {
+            target_contract: target,
+            allowed_function_symbols: fns,
+        };
+
+        // Create the base grant first.
+        client.grant(&owner, &delegate, &1_000, &100, &merchants, &1_000);
+
+        assert_eq!(
+            client.try_re_grant_scoped(&owner, &delegate, &1_000, &100, &merchants, &0, &scope),
+            Err(Ok(PermissionError::InvalidTtl))
+        );
+    }
+
+    #[test]
+    fn grant_with_metadata_rejects_zero_ttl() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+        let admin = Address::generate(&env);
+        register_schema(&env, &client, &admin);
+
+        let meta = PermissionMetadata {
+            policy_hash: soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
+            schema: soroban_sdk::symbol_short!("v1"),
+        };
+
+        assert_eq!(
+            client.try_grant_with_metadata(
+                &owner,
+                &delegate,
+                &1_000,
+                &100,
+                &merchants,
+                &0,
+                &Some(meta)
+            ),
+            Err(Ok(PermissionError::InvalidTtl))
+        );
+    }
+
+    #[test]
+    fn re_grant_with_metadata_rejects_zero_ttl() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+        let admin = Address::generate(&env);
+        register_schema(&env, &client, &admin);
+
+        // Create the base grant first.
+        client.grant(&owner, &delegate, &1_000, &100, &merchants, &1_000);
+
+        let meta = PermissionMetadata {
+            policy_hash: soroban_sdk::BytesN::from_array(&env, &[1u8; 32]),
+            schema: soroban_sdk::symbol_short!("v1"),
+        };
+
+        assert_eq!(
+            client.try_re_grant_with_metadata(
+                &owner,
+                &delegate,
+                &1_000,
+                &100,
+                &merchants,
+                &0,
+                &Some(meta)
+            ),
+            Err(Ok(PermissionError::InvalidTtl))
+        );
+    }
+
+    #[test]
+    fn grant_multi_owner_rejects_zero_ttl() {
+        let env = Env::default();
+        let client = setup(&env);
+        let owner = Address::generate(&env);
+        let delegate = Address::generate(&env);
+        let merchants = Vec::<Address>::new(&env);
+        let mut owners = soroban_sdk::Vec::new(&env);
+        owners.push_back(owner.clone());
+
+        assert_eq!(
+            client.try_grant_multi_owner(
+                &owner, &owners, &delegate, &1_000, &100, &merchants, &0, &1
+            ),
+            Err(Ok(PermissionError::InvalidTtl))
+        );
+    }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Task 4 – guardian-quorum recovery exposed on PermissionsContract
+// ─────────────────────────────────────────────────────────────────────────────
+#[cfg(test)]
+mod recovery_contract_tests {
+    use super::*;
+    use crate::recovery::RECOVERY_COOLDOWN_LEDGERS;
+    use soroban_sdk::testutils::{storage::Instance as _, Address as _, Ledger};
+
+    const START: u32 = 1_000;
+
+    struct Ctx {
+        env: Env,
+        contract_id: Address,
+        account: Address,
+        owner: Address,
+        new_owner: Address,
+        guardians: soroban_sdk::Vec<Address>,
+    }
+
+    impl Ctx {
+        fn client(&self) -> PermissionsContractClient<'_> {
+            PermissionsContractClient::new(&self.env, &self.contract_id)
+        }
+
+        fn guardian(&self, i: u32) -> Address {
+            self.guardians.get(i).unwrap()
+        }
+
+        fn advance_to(&self, seq: u32) {
+            self.env.as_contract(&self.contract_id, || {
+                self.env
+                    .storage()
+                    .instance()
+                    .extend_ttl(PERMISSION_TTL_THRESHOLD, PERMISSION_TTL_BUMP)
+            });
+            self.env.ledger().set_sequence_number(seq);
+        }
+    }
+
+    fn make_ctx() -> Ctx {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_sequence_number(START);
+        let contract_id = env.register(PermissionsContract, ());
+        let mut guardians = soroban_sdk::Vec::new(&env);
+        guardians.push_back(Address::generate(&env));
+        guardians.push_back(Address::generate(&env));
+        guardians.push_back(Address::generate(&env));
+        Ctx {
+            account: Address::generate(&env),
+            owner: Address::generate(&env),
+            new_owner: Address::generate(&env),
+            guardians,
+            contract_id,
+            env,
+        }
+    }
+
+    #[test]
+    fn full_recovery_lifecycle() {
+        let ctx = make_ctx();
+        let client = ctx.client();
+
+        // 1. Initialize
+        assert_eq!(
+            client.try_init_recovery(&ctx.account, &ctx.owner, &ctx.guardians, &2),
+            Ok(Ok(()))
+        );
+        assert_eq!(client.get_recovery_owner(&ctx.account), ctx.owner.clone());
+        assert_eq!(client.get_recovery_quorum(&ctx.account), 2u32);
+        assert_eq!(
+            client.get_recovery_guardians(&ctx.account),
+            ctx.guardians.clone()
+        );
+        assert_eq!(client.get_recovery_request(&ctx.account), None);
+
+        // 2. Submit (guardian 0 is the first approver)
+        let req = client.submit_recovery(&ctx.guardian(0), &ctx.account, &ctx.new_owner);
+        assert_eq!(req.approvals.len(), 1);
+        assert!(client.get_recovery_request(&ctx.account).is_some());
+
+        // 3. Approve (guardian 1 brings it to quorum)
+        let req2 = client.approve_recovery(&ctx.guardian(1), &ctx.account);
+        assert_eq!(req2.approvals.len(), 2);
+
+        // 4. Attempt execution before cool-down – must fail
+        ctx.advance_to(START + RECOVERY_COOLDOWN_LEDGERS - 1);
+        assert_eq!(
+            client.try_execute_recovery(&ctx.account),
+            Err(Ok(RecoveryError::CooldownNotElapsed))
+        );
+
+        // 5. Execute after cool-down
+        ctx.advance_to(START + RECOVERY_COOLDOWN_LEDGERS);
+        assert_eq!(
+            client.try_execute_recovery(&ctx.account),
+            Ok(Ok(ctx.new_owner.clone()))
+        );
+
+        // 6. Owner is now updated
+        assert_eq!(
+            client.get_recovery_owner(&ctx.account),
+            ctx.new_owner.clone()
+        );
+        assert_eq!(client.get_recovery_request(&ctx.account), None);
+
+        // 7. A second execute must fail (request cleared)
+        assert_eq!(
+            client.try_execute_recovery(&ctx.account),
+            Err(Ok(RecoveryError::NoRequest))
+        );
+    }
+
+    #[test]
+    fn owner_can_cancel_recovery() {
+        let ctx = make_ctx();
+        let client = ctx.client();
+
+        client.init_recovery(&ctx.account, &ctx.owner, &ctx.guardians, &2);
+        client.submit_recovery(&ctx.guardian(0), &ctx.account, &ctx.new_owner);
+        client.approve_recovery(&ctx.guardian(1), &ctx.account);
+
+        // Owner cancels before cool-down elapses.
+        assert_eq!(
+            client.try_cancel_recovery(&ctx.owner, &ctx.account),
+            Ok(Ok(()))
+        );
+        assert_eq!(client.get_recovery_request(&ctx.account), None);
+
+        // Even after the cool-down the cancelled request cannot be executed.
+        ctx.advance_to(START + RECOVERY_COOLDOWN_LEDGERS);
+        assert_eq!(
+            client.try_execute_recovery(&ctx.account),
+            Err(Ok(RecoveryError::NoRequest))
+        );
+
+        // Owner is still the original.
+        assert_eq!(client.get_recovery_owner(&ctx.account), ctx.owner.clone());
+    }
+
+    #[test]
+    fn non_guardian_cannot_submit() {
+        let ctx = make_ctx();
+        let client = ctx.client();
+
+        client.init_recovery(&ctx.account, &ctx.owner, &ctx.guardians, &2);
+        let outsider = Address::generate(&ctx.env);
+
+        assert_eq!(
+            client.try_submit_recovery(&outsider, &ctx.account, &ctx.new_owner),
+            Err(Ok(RecoveryError::Unauthorized))
+        );
+    }
+
+    #[test]
+    fn quorum_not_reached_blocks_execution() {
+        let ctx = make_ctx();
+        let client = ctx.client();
+
+        client.init_recovery(&ctx.account, &ctx.owner, &ctx.guardians, &2);
+        // Only one guardian approves (quorum is 2).
+        client.submit_recovery(&ctx.guardian(0), &ctx.account, &ctx.new_owner);
+
+        ctx.advance_to(START + RECOVERY_COOLDOWN_LEDGERS);
+        assert_eq!(
+            client.try_execute_recovery(&ctx.account),
+            Err(Ok(RecoveryError::QuorumNotReached))
+        );
+        assert_eq!(client.get_recovery_owner(&ctx.account), ctx.owner.clone());
+    }
+
+    #[test]
+    fn double_initialize_is_rejected() {
+        let ctx = make_ctx();
+        let client = ctx.client();
+
+        client.init_recovery(&ctx.account, &ctx.owner, &ctx.guardians, &2);
+        assert_eq!(
+            client.try_init_recovery(&ctx.account, &ctx.owner, &ctx.guardians, &2),
+            Err(Ok(RecoveryError::AlreadyInitialized))
+        );
+    }
+
+    #[test]
+    fn non_owner_cannot_cancel() {
+        let ctx = make_ctx();
+        let client = ctx.client();
+
+        client.init_recovery(&ctx.account, &ctx.owner, &ctx.guardians, &2);
+        client.submit_recovery(&ctx.guardian(0), &ctx.account, &ctx.new_owner);
+
+        let impostor = Address::generate(&ctx.env);
+        assert_eq!(
+            client.try_cancel_recovery(&impostor, &ctx.account),
+            Err(Ok(RecoveryError::Unauthorized))
+        );
+        assert!(client.get_recovery_request(&ctx.account).is_some());
     }
 }

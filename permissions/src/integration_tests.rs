@@ -1482,7 +1482,10 @@ fn test_signature_bound_to_v1_fails_on_v2() {
         &0u32,
         &v1_signature,
     );
-    assert!(matches!(result, Err(Err(_))), "V1-bound signature must be rejected");
+    assert!(
+        matches!(result, Err(Err(_))),
+        "V1-bound signature must be rejected"
+    );
     assert_eq!(client.get_relayer_nonce(&t.buyer, &t.agent), 0);
     assert_eq!(client.get_remaining_allowance(&t.buyer, &t.agent), 1000);
 
@@ -2147,15 +2150,14 @@ fn register_verified_merchant(
     merchant_id: u64,
     verifications: u32,
 ) -> u64 {
-    t.env.ledger().set_timestamp(t.env.ledger().timestamp().max(1_000));
+    t.env
+        .ledger()
+        .set_timestamp(t.env.ledger().timestamp().max(1_000));
     client.set_merchant_verifications(&t.admin, &merchant_id, &verifications);
     merchant_id
 }
 
-fn is_merchant_currently_verified(
-    client: &PermissionsContractClient,
-    merchant_id: u64,
-) -> bool {
+fn is_merchant_currently_verified(client: &PermissionsContractClient, merchant_id: u64) -> bool {
     let policy = client.get_verification_policy();
     client.recheck_merchant_verification(&merchant_id, &policy)
 }
@@ -2768,7 +2770,8 @@ fn test_execute_spend_via_channel_parallel_channels() {
             expiration_ledger,
             epoch: 0,
         };
-        let signature = sign_channel_spend(&t.env, &t.permissions_contract_id, &signing_key, message);
+        let signature =
+            sign_channel_spend(&t.env, &t.permissions_contract_id, &signing_key, message);
         let channel_sig = ChannelSpendSignature {
             channel_id,
             nonce: 0,
@@ -3142,7 +3145,10 @@ fn test_execute_spend_via_channel_rejects_bare_xdr_signature() {
         &expiration_ledger,
         &0u32,
     );
-    assert!(matches!(result, Err(Err(_))), "bare XDR signature must fail");
+    assert!(
+        matches!(result, Err(Err(_))),
+        "bare XDR signature must fail"
+    );
     assert_eq!(client.get_channel_nonce(&t.buyer, &t.agent, &1), 0);
     assert_eq!(client.get_remaining_allowance(&t.buyer, &t.agent), 1000);
 

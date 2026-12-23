@@ -355,7 +355,14 @@ fn get_recurring_quota_bumps_ttl_when_below_threshold() {
     let delegate = Address::generate(&env);
     let client = PermissionsContractClient::new(&env, &contract);
 
-    client.grant(&owner, &delegate, &1_000, &1_000, &Vec::new(&env), &(WEEK * 8));
+    client.grant(
+        &owner,
+        &delegate,
+        &1_000,
+        &1_000,
+        &Vec::new(&env),
+        &(WEEK * 8),
+    );
     client.configure_recurring_quota(&owner, &delegate, &WEEK, &1_000, &5_000);
 
     let key = DataKey::RecurringQuota(owner.clone(), delegate.clone());
