@@ -1332,6 +1332,77 @@ fn test_freeze_and_unfreeze_entity() {
     assert!(client.is_frozen(&entity));
     client.unfreeze_entity(&admin, &entity);
     assert!(!client.is_frozen(&entity));
+    assert!(env.as_contract(&client.address, || {
+        !env
+            .storage()
+            .persistent()
+            .has(&DataKey::FrozenStatus(entity.clone()))
+    }));
+}
+
+#[test]
+fn test_admin_freeze_survives_past_default_persistent_ttl() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let entity = Address::generate(&env);
+
+    client.freeze_entity(&admin, &entity);
+    assert!(client.is_frozen(&entity));
+    let frozen_ttl = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::FrozenStatus(entity.clone()))
+    });
+    assert!(frozen_ttl >= PERSISTENT_BUMP_AMOUNT);
+
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += PERSISTENT_BUMP_THRESHOLD + 1_000;
+    });
+
+    assert!(client.is_frozen(&entity));
+}
+
+#[test]
+fn test_auto_freeze_survives_past_default_persistent_ttl() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let entity = Address::generate(&env);
+    let reporters = [
+        Address::generate(&env),
+        Address::generate(&env),
+        Address::generate(&env),
+    ];
+
+    for (index, reporter) in reporters.iter().enumerate() {
+        client.record_transaction(
+            &admin,
+            &(101 + index as u64),
+            &entity,
+            reporter,
+            &1_000,
+            &TransactionOutcome::Released,
+        );
+        client.flag_entity(
+            reporter,
+            &entity,
+            &symbol_short!("fraud"),
+            &None,
+        );
+    }
+
+    assert!(client.is_frozen(&entity));
+    let frozen_ttl = env.as_contract(&client.address, || {
+        env.storage()
+            .persistent()
+            .get_ttl(&DataKey::FrozenStatus(entity.clone()))
+    });
+    assert!(frozen_ttl >= PERSISTENT_BUMP_AMOUNT);
+
+    env.ledger().with_mut(|ledger| {
+        ledger.sequence_number += PERSISTENT_BUMP_THRESHOLD + 1_000;
+    });
+
+    assert!(client.is_frozen(&entity));
 }
 
 #[test]
