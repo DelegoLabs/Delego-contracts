@@ -4,7 +4,10 @@
 use super::*;
 use soroban_sdk::{
     symbol_short,
-    testutils::{storage::Persistent, Address as _, Events, Ledger},
+    testutils::{
+        storage::{Instance, Persistent},
+        Address as _, Events, Ledger,
+    },
     Address, BytesN, Env, IntoVal, Symbol, TryFromVal, TryIntoVal,
 };
 
@@ -5014,3 +5017,320 @@ fn test_resolve_execution_keeper_still_works_after_clearing_keepers() {
     assert_eq!(result, Err(Ok(DelegationError::KeepersNotConfigured)));
 }
 
+// ── Issue #941: instance TTL extensions and typed NotInitialized errors ──────
+
+fn uninitialized() -> (Env, DelegationRegistryClient<'static>) {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(DelegationRegistry, ());
+    let client = DelegationRegistryClient::new(&env, &contract_id);
+    (env, client)
+}
+
+fn instance_ttl(env: &Env, client: &DelegationRegistryClient) -> u32 {
+    env.as_contract(&client.address, || env.storage().instance().get_ttl())
+}
+
+#[test]
+fn test_admin_entrypoints_return_not_initialized_on_uninitialized_contract() {
+    let (env, client) = uninitialized();
+    let caller = Address::generate(&env);
+
+    assert_eq!(
+        client.try_admin_revoke(&caller, &1),
+        Err(Ok(DelegationError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_admin_pause_delegation(&caller, &1),
+        Err(Ok(DelegationError::NotInitialized))
+    );
+    assert_eq!(
+        client.try_admin_resume_delegation(&caller, &1),
+        Err(Ok(DelegationError::NotInitialized))
+    );
+}
+
+#[test]
+fn test_initialize_extends_instance_ttl() {
+    let (env, client) = uninitialized();
+    client.initialize(&Address::generate(&env));
+    assert!(instance_ttl(&env, &client) >= INSTANCE_TTL_BUMP);
+}
+
+#[test]
+fn test_propose_and_accept_admin_extend_instance_ttl() {
+    let (env, client, _admin, _, _, _) = setup();
+    env.mock_all_auths();
+    let new_admin = Address::generate(&env);
+
+    // Let the TTL decay below the threshold; each admin write must refresh it.
+    let decayed = instance_ttl(&env, &client);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + decayed - INSTANCE_TTL_THRESHOLD + 1);
+    assert!(instance_ttl(&env, &client) <= INSTANCE_TTL_THRESHOLD);
+
+    client.propose_admin(&new_admin);
+    let after_propose = instance_ttl(&env, &client);
+    assert!(after_propose >= INSTANCE_TTL_BUMP);
+
+    env.ledger().set_sequence_number(
+        env.ledger().sequence() + after_propose - INSTANCE_TTL_THRESHOLD + 1,
+    );
+    assert!(instance_ttl(&env, &client) <= INSTANCE_TTL_THRESHOLD);
+
+    client.accept_admin();
+    assert!(instance_ttl(&env, &client) >= INSTANCE_TTL_BUMP);
+}
+
+// ── Issue #942: admin_pause expiry guard and sibling-key TTL sync ────────────
+
+#[test]
+fn test_admin_pause_rejects_unswept_expired_delegation() {
+    let (env, client, admin, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    env.ledger().set_sequence_number(100);
+    let label = Symbol::new(&env, "AdminPause_Exp");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100);
+
+    // Past expires_at_ledger (200) but never swept: status is still Active.
+    env.ledger().set_sequence_number(250);
+    assert_eq!(client.get_delegation(&id).status, DelegationStatus::Active);
+
+    assert_eq!(
+        client.try_admin_pause_delegation(&admin, &id),
+        Err(Ok(DelegationError::Expired))
+    );
+    assert_eq!(client.get_delegation(&id).status, DelegationStatus::Active);
+}
+
+fn sibling_ttls(
+    env: &Env,
+    client: &DelegationRegistryClient,
+    id: u64,
+    owner: &Address,
+    label: &Symbol,
+) -> (u32, u32, u32) {
+    env.as_contract(&client.address, || {
+        let storage = env.storage().persistent();
+        (
+            storage.get_ttl(&DataKey::Delegation(id)),
+            storage.get_ttl(&DataKey::DelegationV2(owner.clone(), label.clone())),
+            storage.get_ttl(&DataKey::DelegationNonce(id)),
+        )
+    })
+}
+
+fn assert_mutation_bumps_sibling_keys(
+    mutate: impl Fn(&DelegationRegistryClient, &Address, u64, &Address),
+    start_paused: bool,
+) {
+    let (env, client, admin, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Sibling_TTL");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &LARGE_TTL);
+    if start_paused {
+        client.pause_delegation(&id);
+    }
+
+    // Make sure the standalone nonce key exists so it is covered too.
+    env.as_contract(&client.address, || {
+        let nonce_key = DataKey::DelegationNonce(id);
+        env.storage().persistent().set(&nonce_key, &0u64);
+        env.storage().persistent().extend_ttl(
+            &nonce_key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+    });
+
+    // Advance until the soonest-to-expire sibling is under the bump threshold.
+    let (d, v2, n) = sibling_ttls(&env, &client, id, &owner, &label);
+    let min = d.min(v2).min(n);
+    env.ledger()
+        .set_sequence_number(env.ledger().sequence() + min - PERSISTENT_BUMP_THRESHOLD + 1);
+    let (d, v2, n) = sibling_ttls(&env, &client, id, &owner, &label);
+    assert!(d <= PERSISTENT_BUMP_THRESHOLD);
+    assert!(v2 <= PERSISTENT_BUMP_THRESHOLD);
+    assert!(n <= PERSISTENT_BUMP_THRESHOLD);
+
+    mutate(&client, &admin, id, &owner);
+
+    let (d, v2, n) = sibling_ttls(&env, &client, id, &owner, &label);
+    assert!(d > PERSISTENT_BUMP_THRESHOLD, "Delegation not bumped");
+    assert!(v2 > PERSISTENT_BUMP_THRESHOLD, "DelegationV2 not bumped");
+    assert!(n > PERSISTENT_BUMP_THRESHOLD, "DelegationNonce not bumped");
+}
+
+#[test]
+fn test_pause_delegation_bumps_all_sibling_keys() {
+    assert_mutation_bumps_sibling_keys(|c, _, id, _| { c.pause_delegation(&id); }, false);
+}
+
+#[test]
+fn test_resume_delegation_bumps_all_sibling_keys() {
+    assert_mutation_bumps_sibling_keys(|c, _, id, _| { c.resume_delegation(&id); }, true);
+}
+
+#[test]
+fn test_admin_pause_delegation_bumps_all_sibling_keys() {
+    assert_mutation_bumps_sibling_keys(
+        |c, admin, id, _| { c.admin_pause_delegation(admin, &id); },
+        false,
+    );
+}
+
+#[test]
+fn test_admin_resume_delegation_bumps_all_sibling_keys() {
+    assert_mutation_bumps_sibling_keys(
+        |c, admin, id, _| { c.admin_resume_delegation(admin, &id); },
+        true,
+    );
+}
+
+#[test]
+fn test_update_permissions_bumps_all_sibling_keys() {
+    assert_mutation_bumps_sibling_keys(
+        |c, _, id, _| { assert!(c.clear_permission_flag(&id, &PERM_FLAG_SPEND)); },
+        false,
+    );
+}
+
+// ── Issue #943: config setters on dead delegations, orphaned MerchantSpent ───
+
+fn merchant_filter(env: &Env, merchants: &[&Address]) -> DelegationMerchantFilter {
+    let mut allowed_merchants = Vec::new(env);
+    for m in merchants {
+        allowed_merchants.push_back((*m).clone());
+    }
+    DelegationMerchantFilter {
+        allowed_merchants,
+        is_strict_whitelist: true,
+        max_per_merchant_stroops: 5_000,
+    }
+}
+
+fn assert_config_rejected(
+    env: &Env,
+    client: &DelegationRegistryClient,
+    id: u64,
+    expected: DelegationError,
+) {
+    let merchant = Address::generate(env);
+    assert_eq!(
+        client.try_set_permission_flag(&id, &PERM_FLAG_SPEND),
+        Err(Ok(expected))
+    );
+    assert_eq!(
+        client.try_clear_permission_flag(&id, &PERM_FLAG_SPEND),
+        Err(Ok(expected))
+    );
+    assert_eq!(
+        client.try_set_spend_rate_limit(&id, &100, &1_000),
+        Err(Ok(expected))
+    );
+    assert_eq!(
+        client.try_set_merchant_filter(&id, &merchant_filter(env, &[&merchant])),
+        Err(Ok(expected))
+    );
+    assert!(client.get_spend_rate_limit(&id).is_none());
+    assert!(client.get_merchant_filter(&id).is_none());
+}
+
+#[test]
+fn test_config_setters_reject_revoked_delegation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Cfg_Revoked");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+    client.revoke_delegation(&id);
+
+    assert_config_rejected(&env, &client, id, DelegationError::NotActive);
+}
+
+#[test]
+fn test_config_setters_reject_swept_expired_delegation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    env.ledger().set_sequence_number(100);
+    let label = Symbol::new(&env, "Cfg_Swept");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100);
+
+    env.ledger().set_sequence_number(300);
+    let mut ids = Vec::new(&env);
+    ids.push_back(id);
+    client.sweep_expired(&ids);
+    assert_eq!(client.get_delegation(&id).status, DelegationStatus::Expired);
+
+    assert_config_rejected(&env, &client, id, DelegationError::Expired);
+}
+
+#[test]
+fn test_config_setters_reject_unswept_ledger_expired_delegation() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    env.ledger().set_sequence_number(100);
+    let label = Symbol::new(&env, "Cfg_Unswept");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &100);
+
+    env.ledger().set_sequence_number(250);
+    assert_eq!(client.get_delegation(&id).status, DelegationStatus::Active);
+
+    assert_config_rejected(&env, &client, id, DelegationError::Expired);
+}
+
+#[test]
+fn test_config_setters_still_work_on_active_and_paused_delegations() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Cfg_Live");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+    let merchant = Address::generate(&env);
+
+    client.set_spend_rate_limit(&id, &100, &1_000);
+    client.set_merchant_filter(&id, &merchant_filter(&env, &[&merchant]));
+
+    client.pause_delegation(&id);
+    client.set_spend_rate_limit(&id, &200, &2_000);
+    client.set_merchant_filter(&id, &merchant_filter(&env, &[&merchant]));
+    assert!(client.get_spend_rate_limit(&id).is_some());
+    assert!(client.get_merchant_filter(&id).is_some());
+}
+
+#[test]
+fn test_replacing_merchant_filter_removes_orphaned_merchant_spent() {
+    let (env, client, _, owner, agent_id, permissions_contract) = setup();
+    env.mock_all_auths();
+
+    let label = Symbol::new(&env, "Cfg_Orphans");
+    let id = client.create_delegation(&owner, &agent_id, &permissions_contract, &label, &1000);
+
+    let kept = Address::generate(&env);
+    let dropped = Address::generate(&env);
+    client.set_merchant_filter(&id, &merchant_filter(&env, &[&kept, &dropped]));
+    client.authorize_merchant_checkout(&id, &agent_id, &kept, &300);
+    client.authorize_merchant_checkout(&id, &agent_id, &dropped, &400);
+
+    let has_spent = |m: &Address| {
+        env.as_contract(&client.address, || {
+            env.storage()
+                .persistent()
+                .has(&DataKey::MerchantSpent(id, m.clone()))
+        })
+    };
+    assert!(has_spent(&kept) && has_spent(&dropped));
+
+    // Replace the filter: `dropped` is no longer whitelisted.
+    client.set_merchant_filter(&id, &merchant_filter(&env, &[&kept]));
+
+    assert!(!has_spent(&dropped), "dropped merchant left an orphaned key");
+    assert_eq!(client.get_merchant_spent(&id, &dropped), 0);
+    // Merchants that stay whitelisted keep their accumulated spend.
+    assert!(has_spent(&kept));
+    assert_eq!(client.get_merchant_spent(&id, &kept), 300);
+}

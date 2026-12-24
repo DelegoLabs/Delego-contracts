@@ -468,6 +468,7 @@ version = "0.0.1"
 dependencies = [
  "arbitrary",
  "ed25519-dalek",
+ "p256",
  "soroban-sdk",
 ]
 
