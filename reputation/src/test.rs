@@ -2,8 +2,8 @@
 
 use crate::{
     oracle_proof::test_signing_payload, CarrierProof, DataKey, EntityRole, ReputationConfig,
-    ReputationContract, ReputationContractClient, ReputationError, TransactionOutcome,
-    PERSISTENT_BUMP_AMOUNT, PERSISTENT_BUMP_THRESHOLD, SCORE_WINDOW,
+    ReputationContract, ReputationContractClient, ReputationCursor, ReputationError,
+    TransactionOutcome, PERSISTENT_BUMP_AMOUNT, PERSISTENT_BUMP_THRESHOLD, SCORE_WINDOW,
 };
 use ed25519_dalek::{Signer, SigningKey};
 use soroban_sdk::{
@@ -3542,4 +3542,192 @@ fn record_review_updates_snapshot_once_and_rejects_duplicates_without_recount() 
     let dup = client.try_record_review(&buyer, &seller, &401u64, &20u32, &hash, &true);
     assert_eq!(dup, Err(Ok(ReputationError::DuplicateReviewCommitment)));
     assert_eq!(client.get_snapshot_score(&seller), (160, 2));
+}
+
+// --- Ranked discovery index (get_ranked_merchants) ---
+
+/// Seeds a reputation record directly so tests can exercise arbitrary
+/// non-monotonic score/id combinations without going through the scoring
+/// pipeline. Returns `(entity, merchant_id)`.
+fn seed_ranked_merchant(
+    env: &Env,
+    contract: &Address,
+    score: u32,
+    avg_rating: u32,
+    total_transactions: u64,
+) -> (Address, u64) {
+    let entity = Address::generate(env);
+    let id = env.as_contract(contract, || {
+        let id = ReputationContract::ensure_merchant_id(env, &entity);
+        let rep = crate::ReputationScore {
+            entity: entity.clone(),
+            role: EntityRole::Merchant,
+            score,
+            total_transactions,
+            successful_transactions: total_transactions,
+            disputed_transactions: 0,
+            avg_rating,
+            last_updated: 0,
+        };
+        let key = DataKey::Reputation(entity.clone());
+        env.storage().persistent().set(&key, &rep);
+        env.storage().persistent().extend_ttl(
+            &key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        id
+    });
+    (entity, id)
+}
+
+#[test]
+fn ranked_merchants_paginates_non_monotonic_scores_without_drops() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+    // default_config has min_transactions_threshold = 5; keep every merchant
+    // above it so the raw scores are the effective scores.
+    let scores = [3_000u32, 9_000, 1_000, 7_500, 9_000, 4_200, 8_800, 900];
+    let mut ids = std::vec::Vec::new();
+    for score in scores {
+        let (_entity, id) = seed_ranked_merchant(&env, &client.address, score, 4_000, 10);
+        ids.push(id);
+    }
+    assert_eq!(ids, std::vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+    // Expected strict descending order by (score_bps, merchant_id). The two
+    // 9_000 entries tie on score, so the higher id (4) must come first.
+    let expected = std::vec![
+        (9_000u32, 4u64),
+        (9_000, 1),
+        (8_800, 6),
+        (7_500, 3),
+        (4_200, 5),
+        (3_000, 0),
+        (1_000, 2),
+        (900, 7),
+    ];
+
+    let mut collected = std::vec::Vec::new();
+    let mut cursor: Option<ReputationCursor> = None;
+    let mut pages = 0u32;
+    loop {
+        let page = client.get_ranked_merchants(&cursor, &2);
+        assert_eq!(page.total_count, 8);
+        pages += 1;
+
+        for view in page.merchants.iter() {
+            collected.push((view.score_bps, view.merchant_id));
+        }
+
+        if !page.has_more {
+            assert!(page.next_cursor().is_none());
+            break;
+        }
+
+        let next = page.next_cursor().expect("has_more page exposes a cursor");
+        assert_eq!(next.last_score_bps, page.next_last_score_bps);
+        assert_eq!(next.last_merchant_id, page.next_last_merchant_id);
+        // The cursor points at the last entry actually emitted on this page.
+        assert_eq!(
+            page.merchants.last().map(|v| (v.score_bps, v.merchant_id)),
+            Some((next.last_score_bps, next.last_merchant_id))
+        );
+        cursor = Some(next);
+        assert!(pages <= 8, "pagination did not terminate");
+    }
+
+    assert_eq!(pages, 4);
+    assert_eq!(collected, expected);
+
+    // No duplicates and strict descending ordering across the whole run.
+    for pair in collected.windows(2) {
+        assert!(
+            pair[0].0 > pair[1].0 || (pair[0].0 == pair[1].0 && pair[0].1 > pair[1].1),
+            "ranks not strictly descending: {:?} then {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+    let mut unique = collected.clone();
+    unique.sort();
+    unique.dedup();
+    assert_eq!(unique.len(), collected.len());
+}
+
+#[test]
+fn ranked_merchants_applies_threshold_masking_before_cursor_and_ordering() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+
+    // Below threshold (5): raw score/rating must be masked to 0 in listings,
+    // exactly as get_reputation does.
+    let (masked_low_id, low_id) = seed_ranked_merchant(&env, &client.address, 9_500, 4_900, 4);
+    let (masked_high_id, high_id) = seed_ranked_merchant(&env, &client.address, 8_000, 4_700, 2);
+    // At/above threshold: score is surfaced untouched.
+    let (visible_mid, mid_id) = seed_ranked_merchant(&env, &client.address, 6_000, 4_000, 5);
+    let (visible_top, top_id) = seed_ranked_merchant(&env, &client.address, 8_500, 4_800, 10);
+
+    let masked = client.get_reputation(&masked_low_id);
+    assert_eq!((masked.score, masked.avg_rating), (0, 0));
+
+    // Page 1: visible merchants in descending score order.
+    let page1 = client.get_ranked_merchants(&None, &2);
+    assert_eq!(page1.merchants.len(), 2);
+    assert_eq!(
+        page1.merchants.get(0).unwrap().merchant_id,
+        top_id,
+        "highest effective score first"
+    );
+    assert_eq!(page1.merchants.get(0).unwrap().score_bps, 8_500);
+    assert_eq!(page1.merchants.get(1).unwrap().merchant_id, mid_id);
+    assert_eq!(page1.merchants.get(1).unwrap().score_bps, 6_000);
+    assert!(page1.has_more);
+
+    // Page 2 must return both masked merchants with score 0 (tie broken by
+    // merchant_id descending). If cursor filtering or the page-1 cursor used
+    // the raw 9_500/8_000 scores, these entries would be dropped.
+    let page2 = client.get_ranked_merchants(&page1.next_cursor(), &2);
+    assert_eq!(page2.merchants.len(), 2);
+    assert_eq!(page2.merchants.get(0).unwrap().merchant_id, high_id);
+    assert_eq!(page2.merchants.get(1).unwrap().merchant_id, low_id);
+    for view in page2.merchants.iter() {
+        assert_eq!(view.score_bps, 0);
+        assert_eq!(view.avg_rating, 0);
+    }
+    assert_eq!(
+        page2.merchants.get(0).unwrap().total_transactions,
+        2,
+        "lifetime transaction count is not masked"
+    );
+    assert_eq!(page2.merchants.get(1).unwrap().total_transactions, 4);
+    assert!(!page2.has_more);
+    assert!(page2.next_cursor().is_none());
+
+    // Sanity: the visible records still carry their unmasked score/rating.
+    let top = page1.merchants.get(0).unwrap();
+    assert_eq!(top.entity, visible_top);
+    assert_eq!(top.avg_rating, 4_800);
+    let mid = page1.merchants.get(1).unwrap();
+    assert_eq!(mid.entity, visible_mid);
+    assert_eq!(mid.avg_rating, 4_000);
+    assert_eq!(
+        client.get_merchant_id(&masked_high_id),
+        Some(high_id),
+        "masked merchant remains discoverable"
+    );
+}
+
+#[test]
+fn ranked_merchants_returns_empty_page_without_merchants() {
+    let env = Env::default();
+    let (client, _admin) = setup(&env);
+
+    let page = client.get_ranked_merchants(&None, &10);
+    assert_eq!(page.merchants.len(), 0);
+    assert!(!page.has_more);
+    assert_eq!(page.next_last_score_bps, 0);
+    assert_eq!(page.next_last_merchant_id, 0);
+    assert_eq!(page.total_count, 0);
+    assert!(page.next_cursor().is_none());
 }
