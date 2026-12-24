@@ -1261,6 +1261,25 @@ fn insert_ranked_candidate(
     }
 }
 
+/// Hard upper bound on a page of fraud reports returned by
+/// [`ReputationContract::get_fraud_reports_by_target`]. A larger `limit` is
+/// clamped so one call cannot read an unbounded number of entries.
+pub const MAX_PAGE_LIMIT: u32 = MAX_PAGE_SIZE;
+
+/// Storage keys for fraud-report bond escrow.
+///
+/// Kept separate from [`DataKey`] because `DataKey` is at the Soroban
+/// contract-spec variant limit (see [`flags::FlagBondKey`]).
+#[contracttype]
+pub enum FraudBondKey {
+    /// Admin-configured token contract that fraud-report bonds are paid in.
+    FraudBondToken,
+    /// Token a report's bond was escrowed in, keyed by `report_id`. Present
+    /// only while the bond is held, so a report filed before escrow existed
+    /// (no entry) is never refunded tokens the contract did not receive.
+    FraudBondEscrow(u64),
+}
+
 /// Persistent entries are bumped when they approach expiry and kept alive
 /// for roughly 30 days, matching the repository's persistent-storage policy.
 const PERSISTENT_BUMP_THRESHOLD: u32 = 17_280;
@@ -4205,8 +4224,40 @@ impl ReputationContract {
 
     // --- Fraud Reporting ---
 
-    /// File a fraud report with staked bond. Reporter must bond 50 USDC (or configured amount).
-    /// If report is confirmed by moderators, reporter earns bounty. If frivolous, bond is slashed.
+    /// Configure the token contract fraud-report bonds are paid in. Admin-only.
+    ///
+    /// Changing the token only affects reports filed afterwards: each report
+    /// remembers the token its bond was escrowed in and is settled in it.
+    pub fn set_fraud_bond_token(
+        env: Env,
+        admin: Address,
+        token: Address,
+    ) -> Result<(), ReputationError> {
+        admin.require_auth();
+        Self::require_caller_is_admin(&env, &admin)?;
+        env.storage()
+            .instance()
+            .set(&FraudBondKey::FraudBondToken, &token);
+        env.storage()
+            .instance()
+            .extend_ttl(PERSISTENT_BUMP_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+        Ok(())
+    }
+
+    /// Return the configured fraud-report bond token, if any.
+    pub fn get_fraud_bond_token(env: Env) -> Option<Address> {
+        env.storage().instance().get(&FraudBondKey::FraudBondToken)
+    }
+
+    /// File a fraud report with a staked bond of at least 50 USDC
+    /// (`500_000_000` stroops).
+    ///
+    /// `staked_bond_stroops` is transferred from `reporter` into this contract
+    /// in the token set by [`Self::set_fraud_bond_token`], and held until
+    /// [`Self::resolve_fraud_report`] refunds it (valid report) or slashes it
+    /// (frivolous report). Fails with [`ReputationError::NotInitialized`] when
+    /// no bond token is configured, and with [`ReputationError::InvalidParam`]
+    /// when `reporter == target_entity`.
     pub fn file_fraud_report(
         env: Env,
         reporter: Address,
@@ -4216,11 +4267,27 @@ impl ReputationContract {
     ) -> Result<u64, ReputationError> {
         reporter.require_auth();
 
+        // An entity cannot report itself: a self-report could only be used to
+        // farm a bounty or game the report index.
+        if reporter == target_entity {
+            return Err(ReputationError::InvalidParam);
+        }
+
         // Minimum bond: 50 USDC in stroops (50 * 10^7 = 500_000_000)
         let min_bond_stroops: i128 = 500_000_000;
         if staked_bond_stroops < min_bond_stroops {
             return Err(ReputationError::InvalidFraudBond);
         }
+
+        // Escrow the bond before any state is written; a failed transfer
+        // aborts the whole call.
+        let bond_token = Self::get_fraud_bond_token(env.clone())
+            .ok_or(ReputationError::NotInitialized)?;
+        token::Client::new(&env, &bond_token).transfer(
+            &reporter,
+            &env.current_contract_address(),
+            &staked_bond_stroops,
+        );
 
         // Generate unique report_id
         let counter_key = DataKey::FraudReportCounter;
@@ -4243,6 +4310,14 @@ impl ReputationContract {
         env.storage().persistent().set(&report_key, &report);
         env.storage().persistent().extend_ttl(
             &report_key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+
+        let escrow_key = FraudBondKey::FraudBondEscrow(report_id);
+        env.storage().persistent().set(&escrow_key, &bond_token);
+        env.storage().persistent().extend_ttl(
+            &escrow_key,
             PERSISTENT_BUMP_THRESHOLD,
             PERSISTENT_BUMP_AMOUNT,
         );
@@ -4270,8 +4345,12 @@ impl ReputationContract {
         Ok(report_id)
     }
 
-    /// Resolve a fraud report. Admin/governance only. If `is_valid` = true, reporter
-    /// receives bounty and is refunded bond. If false, reporter's bond is slashed.
+    /// Resolve a fraud report. Admin only.
+    ///
+    /// If `is_valid`, the escrowed bond is refunded to the reporter. If not,
+    /// the bond is slashed: it stays in the contract and is not returned.
+    /// State is written (and its TTL extended) before the refund transfer
+    /// (checks-effects-interactions), so a report can be settled only once.
     pub fn resolve_fraud_report(
         env: Env,
         admin: Address,
@@ -4299,17 +4378,38 @@ impl ReputationContract {
         };
         report.resolved_at = Some(env.ledger().timestamp());
 
+        // Effects: persist the resolution and release the escrow record before
+        // any token moves.
         env.storage().persistent().set(&report_key, &report);
+        env.storage().persistent().extend_ttl(
+            &report_key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
+        let escrow_key = FraudBondKey::FraudBondEscrow(report_id);
+        let escrowed_token: Option<Address> = env.storage().persistent().get(&escrow_key);
+        if escrowed_token.is_some() {
+            env.storage().persistent().remove(&escrow_key);
+        }
 
-        // Event emits outcome: valid reports get bounty, invalid reports lose bond
+        // Event emits outcome: valid reports are refunded, invalid reports lose bond
         env.events().publish(
             (symbol_short!("reput"), symbol_short!("fraud_res")),
             report.clone(),
         );
 
-        // If valid: reporter earns bounty (off-chain payout or treasury transfer)
-        // If invalid: slash reporter's bond (off-chain slashing or treasury claim)
-        // Details left to governance contract that calls this
+        // Interactions: refund a valid report's bond. A slashed bond stays in
+        // the contract. A report filed before bonds were escrowed has no
+        // escrow record and moves no tokens.
+        if is_valid {
+            if let Some(bond_token) = escrowed_token {
+                token::Client::new(&env, &bond_token).transfer(
+                    &env.current_contract_address(),
+                    &report.reporter,
+                    &report.staked_bond_stroops,
+                );
+            }
+        }
 
         Ok(report)
     }
@@ -4321,7 +4421,8 @@ impl ReputationContract {
             .get(&DataKey::FraudReport(report_id))
     }
 
-    /// Get all fraud reports targeting an entity.
+    /// Get fraud reports targeting an entity, `limit` at a time starting at
+    /// `offset`. `limit` is clamped to [`MAX_PAGE_LIMIT`].
     pub fn get_fraud_reports_by_target(
         env: Env,
         target_entity: Address,
@@ -4336,6 +4437,7 @@ impl ReputationContract {
             .unwrap_or_else(|| Vec::new(&env));
 
         let mut result = Vec::new(&env);
+        let limit = limit.min(MAX_PAGE_LIMIT);
         let end = offset.saturating_add(limit).min(report_ids.len());
         let mut i = offset;
         while i < end {
