@@ -33,7 +33,13 @@ pub use oracle::*;
 /// Merchant security bond staking and slash enforcement (issue #551).
 pub mod bond;
 pub use bond::{
-    BondDepositedEvent, BondSlashedEvent, BondStakingTrait, MerchantBond, BOND_LOCK_PERIOD_SECS,
+    BondDepositedEvent, BondSlashedEvent, BondStakingTrait, BondWithdrawnEvent, MerchantBond, BOND_LOCK_PERIOD_SECS,
+};
+/// Merchant verification tier system (issue #552).
+pub mod tier;
+pub use tier::{
+    MerchantStats, MerchantTier, MerchantTierUpdated, TierThreshold, apply_tier_update,
+    dispute_rate_basis_points, evaluate_tier, meets_threshold, threshold_for,
 };
 /// Listing storage TTL constants and metadata (issue #477).
 pub mod constants;
@@ -5462,10 +5468,10 @@ impl MarketplaceContract {
             return Err(MarketplaceError::Unauthorized);
         }
 
-        // Can't enter maintenance if closed or banned
-        if matches!(
+        // Restrict to Registered or Verified status only
+        if !matches!(
             merchant.status,
-            MerchantStatus::Closed | MerchantStatus::Banned
+            MerchantStatus::Registered | MerchantStatus::Verified
         ) {
             return Err(MarketplaceError::MerchantClosed);
         }
@@ -5508,6 +5514,11 @@ impl MarketplaceContract {
         env.storage()
             .persistent()
             .set(&DataKey::Merchant(merchant_id), &merchant);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Merchant(merchant_id),
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
 
         // Emit event
         env.events().publish(
@@ -5577,6 +5588,11 @@ impl MarketplaceContract {
         env.storage()
             .persistent()
             .set(&DataKey::Merchant(merchant_id), &merchant);
+        env.storage().persistent().extend_ttl(
+            &DataKey::Merchant(merchant_id),
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
 
         // Clean up maintenance window
         env.storage()
@@ -5660,6 +5676,13 @@ impl MarketplaceContract {
         env.storage()
             .persistent()
             .set(&DataKey::Merchant(merchant_id), &merchant);
+        env.storage()
+            .persistent()
+            .extend_ttl(
+                &DataKey::Merchant(merchant_id),
+                PERSISTENT_BUMP_THRESHOLD,
+                PERSISTENT_BUMP_AMOUNT,
+            );
 
         // Clean up maintenance window
         env.storage()

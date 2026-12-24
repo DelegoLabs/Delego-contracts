@@ -64,6 +64,18 @@ pub struct BondSlashedEvent {
     pub slashed_amount: i128,
 }
 
+/// Emitted when a merchant withdraws staked security bond.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BondWithdrawnEvent {
+    /// Merchant that withdrew.
+    pub merchant: Address,
+    /// Amount withdrawn.
+    pub amount: i128,
+    /// Total staked remaining after withdrawal.
+    pub remaining_staked: i128,
+}
+
 /// Storage keys owned by the bond vault. Kept in their own namespace so the
 /// main `DataKey` enum does not grow.
 #[contracttype]
@@ -107,6 +119,20 @@ pub trait BondStakingTrait {
         slash_amount: i128,
         beneficiary: Address,
     ) -> Result<bool, MarketplaceError>;
+
+    /// Withdraws `amount` from `merchant`'s staked bond after the lock period expires.
+    ///
+    /// # Errors
+    /// - [`MarketplaceError::ZeroBondAmount`] if `amount` is not positive.
+    /// - [`MarketplaceError::DepositNotFound`] if the merchant has no bond.
+    /// - [`MarketplaceError::InsufficientDeposit`] if `amount` exceeds the staked balance.
+    /// - [`MarketplaceError::InvalidParam`] if the bond is still locked or the
+    ///   withdraw would cause an overflow.
+    fn withdraw_bond(
+        env: Env,
+        merchant: Address,
+        amount: i128,
+    ) -> Result<i128, MarketplaceError>;
 
     /// Returns `merchant`'s security bond, if one was ever staked.
     fn get_security_bond(env: Env, merchant: Address) -> Option<MerchantBond>;
@@ -237,15 +263,73 @@ impl BondStakingTrait for MarketplaceContract {
         Ok(true)
     }
 
+    fn withdraw_bond(
+        env: Env,
+        merchant: Address,
+        amount: i128,
+    ) -> Result<i128, MarketplaceError> {
+        merchant.require_auth();
+
+        if amount <= 0 {
+            return Err(MarketplaceError::ZeroBondAmount);
+        }
+
+        let mut bond = load_bond(&env, &merchant).ok_or(MarketplaceError::DepositNotFound)?;
+        
+        // Check that the lock period has expired
+        if env.ledger().timestamp() < bond.locked_until {
+            return Err(MarketplaceError::InvalidParam);
+        }
+
+        // Check sufficient staked amount
+        if amount > bond.staked_amount {
+            return Err(MarketplaceError::InsufficientDeposit);
+        }
+
+        // CEI: State update before token transfer
+        bond.staked_amount = bond
+            .staked_amount
+            .checked_sub(amount)
+            .ok_or(MarketplaceError::InvalidParam)?;
+        save_bond(&env, &bond);
+
+        // Transfer tokens back to merchant
+        let vault = env.current_contract_address();
+        let token_client = soroban_sdk::token::Client::new(&env, &bond.token);
+        token_client.transfer(&vault, &merchant, &amount);
+
+        env.events().publish(
+            (
+                symbol_short!("mkplc"),
+                symbol_short!("bond_wth"),
+                merchant.clone(),
+            ),
+            BondWithdrawnEvent {
+                merchant,
+                amount,
+                remaining_staked: bond.staked_amount,
+            },
+        );
+
+        Ok(bond.staked_amount)
+    }
+
     fn get_security_bond(env: Env, merchant: Address) -> Option<MerchantBond> {
         load_bond(&env, &merchant)
     }
 }
 
 fn load_bond(env: &Env, merchant: &Address) -> Option<MerchantBond> {
-    env.storage()
+    let key = BondKey::SecurityBond(merchant.clone());
+    let bond = env.storage()
         .persistent()
-        .get(&BondKey::SecurityBond(merchant.clone()))
+        .get(&key);
+    if bond.is_some() {
+        env.storage()
+            .persistent()
+            .extend_ttl(&key, PERSISTENT_BUMP_THRESHOLD, PERSISTENT_BUMP_AMOUNT);
+    }
+    bond
 }
 
 fn save_bond(env: &Env, bond: &MerchantBond) {
