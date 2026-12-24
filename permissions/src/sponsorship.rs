@@ -42,9 +42,11 @@ pub struct SponsorshipPolicy {
 }
 
 fn extend_sponsorship_ttl(env: &Env, key: &SponsorshipDataKey) {
-    env.storage()
-        .persistent()
-        .extend_ttl(key, SPONSORSHIP_TTL_THRESHOLD, SPONSORSHIP_TTL_EXTEND_TO);
+    env.storage().persistent().extend_ttl(
+        key,
+        SPONSORSHIP_TTL_THRESHOLD,
+        SPONSORSHIP_TTL_EXTEND_TO,
+    );
 }
 
 /// Reads the sponsorship policy for `sponsor`, extending its TTL when present.
@@ -117,7 +119,12 @@ pub fn configure(
     write_policy(env, sponsor, &policy);
     env.events().publish(
         (symbol_short!("perm"), symbol_short!("gas_cfg")),
-        (sponsor.clone(), relayer.clone(), max_fee_per_tx_stroops, remaining_tx_count),
+        (
+            sponsor.clone(),
+            relayer.clone(),
+            max_fee_per_tx_stroops,
+            remaining_tx_count,
+        ),
     );
     Ok(())
 }
@@ -362,7 +369,12 @@ pub fn deduct_sponsorship_fee(
 
     env.events().publish(
         (symbol_short!("perm"), symbol_short!("gas_ded")),
-        (relayer.clone(), fee_stroops, quota.sponsor_balance_stroops, quota.remaining_tx_count),
+        (
+            relayer.clone(),
+            fee_stroops,
+            quota.sponsor_balance_stroops,
+            quota.remaining_tx_count,
+        ),
     );
 
     Ok(())
@@ -636,9 +648,18 @@ mod tests {
         let token_client = TokenClient::new(&s.env, &s.fee_token);
         client.fund_sponsorship(&s.sponsor, &25_000);
 
-        assert_eq!(client.charge_sponsored_fee(&s.sponsor, &s.relayer, &7_500), 17_500);
+        assert_eq!(
+            client.charge_sponsored_fee(&s.sponsor, &s.relayer, &7_500),
+            17_500
+        );
         assert_eq!(client.get_sponsorship_balance(&s.sponsor), 17_500);
-        assert_eq!(client.get_sponsorship_policy(&s.sponsor).unwrap().remaining_tx_count, 2);
+        assert_eq!(
+            client
+                .get_sponsorship_policy(&s.sponsor)
+                .unwrap()
+                .remaining_tx_count,
+            2
+        );
         assert_eq!(token_client.balance(&s.relayer), 7_500);
         assert_eq!(token_client.balance(&s.client_id), 17_500);
 
@@ -668,7 +689,13 @@ mod tests {
         );
         // Nothing moved.
         assert_eq!(client.get_sponsorship_balance(&s.sponsor), 4_000);
-        assert_eq!(client.get_sponsorship_policy(&s.sponsor).unwrap().remaining_tx_count, 5);
+        assert_eq!(
+            client
+                .get_sponsorship_policy(&s.sponsor)
+                .unwrap()
+                .remaining_tx_count,
+            5
+        );
         assert_eq!(token_client.balance(&s.relayer), 0);
         assert_eq!(token_client.balance(&s.client_id), 4_000);
     }
@@ -840,7 +867,10 @@ mod tests {
         client.charge_sponsored_fee(&s.sponsor, &s.relayer, &5_000);
         assert_eq!(client.get_sponsorship_balance(&s.sponsor), 25_000);
         assert_eq!(
-            client.get_sponsorship_policy(&s.sponsor).unwrap().remaining_tx_count,
+            client
+                .get_sponsorship_policy(&s.sponsor)
+                .unwrap()
+                .remaining_tx_count,
             3
         );
 
@@ -864,14 +894,10 @@ mod tests {
         let events = s.env.events().all();
         assert!(events.iter().any(|(_, topics, _)| {
             if topics.len() == 2 {
-                let t0: Result<soroban_sdk::Symbol, _> = soroban_sdk::TryIntoVal::try_into_val(
-                    &topics.get(0).unwrap(),
-                    &s.env,
-                );
-                let t1: Result<soroban_sdk::Symbol, _> = soroban_sdk::TryIntoVal::try_into_val(
-                    &topics.get(1).unwrap(),
-                    &s.env,
-                );
+                let t0: Result<soroban_sdk::Symbol, _> =
+                    soroban_sdk::TryIntoVal::try_into_val(&topics.get(0).unwrap(), &s.env);
+                let t1: Result<soroban_sdk::Symbol, _> =
+                    soroban_sdk::TryIntoVal::try_into_val(&topics.get(1).unwrap(), &s.env);
                 t0 == Ok(symbol_short!("perm")) && t1 == Ok(symbol_short!("gas_react"))
             } else {
                 false
@@ -899,7 +925,10 @@ mod tests {
             21_000
         );
         assert_eq!(
-            client.get_sponsorship_policy(&s.sponsor).unwrap().remaining_tx_count,
+            client
+                .get_sponsorship_policy(&s.sponsor)
+                .unwrap()
+                .remaining_tx_count,
             2
         );
     }
@@ -925,14 +954,10 @@ mod tests {
         let events = s.env.events().all();
         assert!(events.iter().any(|(_, topics, _)| {
             if topics.len() == 2 {
-                let t0: Result<soroban_sdk::Symbol, _> = soroban_sdk::TryIntoVal::try_into_val(
-                    &topics.get(0).unwrap(),
-                    &s.env,
-                );
-                let t1: Result<soroban_sdk::Symbol, _> = soroban_sdk::TryIntoVal::try_into_val(
-                    &topics.get(1).unwrap(),
-                    &s.env,
-                );
+                let t0: Result<soroban_sdk::Symbol, _> =
+                    soroban_sdk::TryIntoVal::try_into_val(&topics.get(0).unwrap(), &s.env);
+                let t1: Result<soroban_sdk::Symbol, _> =
+                    soroban_sdk::TryIntoVal::try_into_val(&topics.get(1).unwrap(), &s.env);
                 t0 == Ok(symbol_short!("perm")) && t1 == Ok(symbol_short!("gas_lim"))
             } else {
                 false
