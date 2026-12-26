@@ -29,6 +29,7 @@
 #![allow(clippy::too_many_arguments)]
 #![warn(missing_docs)]
 mod crypto;
+mod scope;
 /// Multi-signature approval management (issue #687).
 pub mod multisig;
 /// Guardian-quorum account recovery (issue #686).
@@ -47,6 +48,7 @@ pub use recovery::{RecoveryError, RecoveryRequest};
 pub use recurring_quota::RecurringQuotaConfig;
 pub use sponsorship::{GasSponsorshipQuota, SponsorshipDataKey, SponsorshipPolicy};
 pub use tickets::{SpendTicket, TicketDataKey, TicketError};
+pub use scope::{validate as validate_operation_scope, OperationScope};
 
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, xdr::ToXdr, Address, BytesN,
@@ -353,6 +355,14 @@ pub enum PermissionError {
     InvalidTtl = 2433,
 }
 
+impl PermissionError {
+    /// Alias used by operation-scope checks. Soroban's error ABI is limited to
+    /// the existing 50 variants, so this preserves the published error code
+    /// while giving callers a scope-specific name.
+    #[allow(non_upper_case_globals)]
+    pub const UnauthorizedScope: Self = Self::UnauthorizedFunction;
+}
+
 /// Epoch period for allowance reset logic.
 /// Controls how frequently the spent counter resets based on ledger time.
 #[contracttype]
@@ -599,6 +609,8 @@ pub struct SessionKeyConfig {
     pub session_key: Address,
     pub max_spend_per_session: i128,
     pub valid_until_ledger: u32,
+    /// Bitmask of operations this session key may invoke.
+    pub granted_scopes: u32,
     /// Absolute UNIX timestamp (seconds) after which the session is invalid.
     /// Every authorization checks `env.ledger().timestamp() < expires_at`
     /// before any spend is permitted (issue #566).
@@ -1771,6 +1783,11 @@ impl PermissionsContract {
             return Err(PermissionError::AlreadyGranted);
         }
         if owner == config.session_key || config.max_spend_per_session <= 0 {
+            return Err(PermissionError::InvalidParam);
+        }
+        if config.granted_scopes == 0
+            || config.granted_scopes & !OperationScope::AllOperations.bit() != 0
+        {
             return Err(PermissionError::InvalidParam);
         }
 
@@ -3321,6 +3338,18 @@ impl PermissionsContract {
             .temporary()
             .get::<_, EphemeralSessionState>(&session_key)
         {
+            if let Some(function) = invoked_function.as_ref() {
+                let requested_operation = OperationScope::from_function(&env, function)
+                    .ok_or(PermissionError::UnauthorizedScope)?;
+                if !validate_operation_scope(session.config.granted_scopes, requested_operation) {
+                    return Err(PermissionError::UnauthorizedScope);
+                }
+            } else if session.config.granted_scopes != OperationScope::AllOperations as u32 {
+                // The legacy spend entrypoint has no operation name. It is
+                // retained only for unrestricted session keys; scoped keys
+                // must use execute_spend_scoped and state the operation.
+                return Err(PermissionError::UnauthorizedScope);
+            }
             let current_ledger = env.ledger().sequence();
             if current_ledger > session.config.valid_until_ledger {
                 return Err(PermissionError::Expired);
@@ -8539,6 +8568,7 @@ mod transfer_permission_tests {
                 max_spend_per_session: 500,
                 valid_until_ledger: SEQ + 500,
                 expires_at: 999_000,
+                granted_scopes: OperationScope::AllOperations as u32,
             },
         );
 
