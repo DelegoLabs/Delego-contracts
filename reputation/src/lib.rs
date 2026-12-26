@@ -1784,6 +1784,11 @@ impl ReputationContract {
             return Err(ReputationError::DuplicateRating);
         }
 
+        if Self::get_authorized_escrow_contract(env.clone()).as_ref()
+            != Some(&proof.escrow_contract)
+        {
+            return Err(ReputationError::UnverifiedOrder);
+        }
         let args = soroban_sdk::vec![&env, proof.escrow_id.into_val(&env)];
         let call_result = env.try_invoke_contract::<EscrowRecordMirror, InvokeError>(
             &proof.escrow_contract,
@@ -1818,7 +1823,7 @@ impl ReputationContract {
         // Record the verified purchase review commitment. The proof binds the
         // settlement but carries no review text, so the content hash is empty.
         let review_id = proof.escrow_id;
-        let _ = Self::record_review(
+        Self::record_review(
             env.clone(),
             rater.clone(),
             entity.clone(),
@@ -1826,7 +1831,7 @@ impl ReputationContract {
             rating,
             BytesN::<32>::from_array(&env, &[0u8; 32]),
             true,
-        );
+        )?;
 
         let record_key = DataKey::TransactionRecord(proof.escrow_id);
         let existing: Option<TransactionRecord> = env.storage().persistent().get(&record_key);
@@ -1904,6 +1909,12 @@ impl ReputationContract {
             rated.push_back(proof.escrow_id);
             env.storage().persistent().set(&rated_key, &rated);
         }
+
+        env.storage().persistent().extend_ttl(
+            &rated_key,
+            PERSISTENT_BUMP_THRESHOLD,
+            PERSISTENT_BUMP_AMOUNT,
+        );
 
         match history_len_before {
             Some(len_before) => Self::apply_incremental_score_update(&env, &entity, len_before)?,

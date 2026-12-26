@@ -3477,7 +3477,7 @@ fn setup_review_commitment(
     Address,
     Address,
 ) {
-    let (client, _admin) = setup(env);
+    let (client, admin) = setup(env);
     let contract_id = client.address.clone();
     let buyer = Address::generate(env);
     let seller = Address::generate(env);
@@ -3486,7 +3486,57 @@ fn setup_review_commitment(
         MockEscrowContract,
         (buyer.clone(), seller.clone(), token.clone()),
     );
+    client.set_authorized_escrow_contract(&admin, &escrow_contract);
     (client, contract_id, escrow_contract, buyer, seller)
+}
+
+#[test]
+fn verified_review_requires_configured_escrow_and_preserves_tracking() {
+    let env = Env::default();
+    let (client, admin) = setup(&env);
+    let buyer = Address::generate(&env);
+    let seller = Address::generate(&env);
+    let escrow = env.register(
+        MockEscrowContract,
+        (buyer.clone(), seller.clone(), Address::generate(&env)),
+    );
+    let proof = crate::VerifiedReviewProof {
+        escrow_id: 7,
+        escrow_contract: escrow.clone(),
+        order_hash: BytesN::from_array(&env, &[0; 32]),
+    };
+    assert_eq!(
+        client.try_submit_verified_review(&buyer, &seller, &proof, &100),
+        Err(Ok(ReputationError::UnverifiedOrder))
+    );
+    assert_eq!(
+        client.try_set_authorized_escrow_contract(&buyer, &escrow),
+        Err(Ok(ReputationError::Unauthorized))
+    );
+    client.set_authorized_escrow_contract(&admin, &Address::generate(&env));
+    assert_eq!(
+        client.try_submit_verified_review(&buyer, &seller, &proof, &100),
+        Err(Ok(ReputationError::UnverifiedOrder))
+    );
+    client.set_authorized_escrow_contract(&admin, &escrow);
+    client.submit_review_commitment(&buyer, &7, &100, &proof.order_hash, &escrow);
+    assert_eq!(
+        client.try_submit_verified_review(&buyer, &seller, &proof, &100),
+        Err(Ok(ReputationError::DuplicateReviewCommitment))
+    );
+    let fresh = crate::VerifiedReviewProof {
+        escrow_id: 8,
+        ..proof
+    };
+    client.submit_verified_review(&buyer, &seller, &fresh, &100);
+    env.as_contract(&client.address, || {
+        let key = DataKey::RatedEscrows(buyer.clone());
+        assert!(env.storage().persistent().get_ttl(&key) >= PERSISTENT_BUMP_THRESHOLD);
+        assert!(!env
+            .storage()
+            .persistent()
+            .has(&DataKey::VerifiedEscrowReview(7)));
+    });
 }
 
 #[test]
