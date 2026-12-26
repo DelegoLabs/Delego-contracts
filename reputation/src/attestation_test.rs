@@ -134,6 +134,8 @@ fn attested_review_consumes_attestation_and_flags_verified_purchase() {
             .unwrap()
     });
     assert!(commitment.verified_purchase);
+    assert_eq!(commitment.rating, 5);
+    assert_eq!(ctx.client.get_snapshot_average(&merchant), 10_000);
     assert_eq!(commitment.escrow_id, 42);
     assert_eq!(commitment.reviewer, buyer);
     assert_eq!(commitment.merchant, merchant);

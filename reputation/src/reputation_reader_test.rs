@@ -194,7 +194,7 @@ fn test_get_merchant_average_rating_via_trait() {
     );
 
     // Rate the merchant
-    let rating = 8_000u32; // 80%
+    let rating = 80u32; // 80%
     client.rate_entity(&rater, &1, &merchant, &rating);
 
     // Get average rating via trait
@@ -206,7 +206,7 @@ fn test_get_merchant_average_rating_via_trait() {
             )
         })
         .expect("Should get average rating");
-    assert_eq!(avg_rating, rating);
+    assert_eq!(avg_rating, 8_000);
 }
 
 #[test]

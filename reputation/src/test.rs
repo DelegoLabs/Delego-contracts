@@ -943,7 +943,36 @@ fn test_rate_entity_happy_path() {
     client.rate_entity(&counterparty, &1u64, &entity, &90u32);
 
     let breakdown = client.get_reputation_breakdown(&entity, &0u32, &10u32);
-    assert_eq!(breakdown.get(0).unwrap().rating, Some(90u32));
+    assert_eq!(breakdown.get(0).unwrap().rating, Some(9_000u32));
+}
+
+#[test]
+fn rating_endpoints_use_basis_points_in_scores() {
+    for (input, bps) in [(20, 2_000), (100, 10_000)] {
+        let env = Env::default();
+        let (client, admin) = setup(&env);
+        let entity = Address::generate(&env);
+        let buyer = Address::generate(&env);
+        for id in 0..5 {
+            client.record_transaction(
+                &admin,
+                &id,
+                &entity,
+                &buyer,
+                &1_000,
+                &TransactionOutcome::Released,
+            );
+        }
+        for invalid in [19, 101] {
+            assert_eq!(
+                client.try_rate_entity(&buyer, &0, &entity, &invalid),
+                Err(Ok(ReputationError::InvalidRatingValue))
+            );
+        }
+        client.rate_entity(&buyer, &0, &entity, &input);
+        assert_eq!(client.get_reputation(&entity).avg_rating, bps);
+        assert_eq!(client.get_snapshot_average(&entity), bps);
+    }
 }
 
 #[test]
@@ -978,7 +1007,7 @@ fn test_rate_entity_updates_avg_rating() {
     let rep = client.get_reputation(&entity);
     // All five records are equally fresh (same recorded_at), so the two
     // ratings carry equal weight: (80 + 100) / 2 = 90.
-    assert_eq!(rep.avg_rating, 90);
+    assert_eq!(rep.avg_rating, 9_000);
 }
 
 #[test]
@@ -2111,7 +2140,7 @@ fn test_score_recalculates_after_feedback_submission() {
 
     // Submit feedback for one of the escrows. Feedback drives a full score
     // recompute, which is what emits the score-updated event.
-    client.rate_entity(&counterparty, &1, &entity, &8_000);
+    client.rate_entity(&counterparty, &1, &entity, &80);
 
     // Verify that a ReputationScoreUpdatedEvent was emitted with the
     // correct topic schema (reput, updated, entity). The host clears the
@@ -2470,7 +2499,7 @@ fn test_hundred_consecutive_negative_reviews_never_wrap() {
     }
     assert_eq!(client.get_reputation(&entity).score, 10_000);
 
-    // 100 consecutive negative reviews: refunded outcomes rated 0/10_000.
+    // 100 consecutive negative reviews: refunded outcomes rated one star.
     for i in 5..105u64 {
         let one_off_reviewer = Address::generate(&env);
         client.record_transaction(
@@ -2481,7 +2510,7 @@ fn test_hundred_consecutive_negative_reviews_never_wrap() {
             &1_000i128,
             &TransactionOutcome::Refunded,
         );
-        client.rate_entity(&one_off_reviewer, &i, &entity, &0u32);
+        client.rate_entity(&one_off_reviewer, &i, &entity, &20u32);
 
         let rep = client.get_reputation(&entity);
         assert!(
@@ -2574,7 +2603,7 @@ fn test_mixed_extreme_outcome_sequences_stay_bounded() {
                 &outcome,
             );
             if !is_disputed {
-                let rating = (next(&mut state) % 10_001) as u32;
+                let rating = 20 + (next(&mut state) % 81) as u32;
                 client.rate_entity(&one_off_counterparty, &i, &entity, &rating);
             }
 
@@ -3584,11 +3613,11 @@ fn submit_verified_review_updates_snapshot_and_emits_checkpoint_event() {
     client.submit_verified_review(&buyer, &seller, &proof, &80u32);
 
     // Counted exactly once even though it routes through `record_review`.
-    assert_eq!(client.get_snapshot_score(&seller), (80, 1));
+    assert_eq!(client.get_snapshot_score(&seller), (8_000, 1));
     let snap = client.get_reputation_snapshot(&seller).unwrap();
     assert_eq!(snap.merchant, seller);
     assert_eq!(snap.review_count, 1);
-    assert_eq!(snap.cumulative_score, 80);
+    assert_eq!(snap.cumulative_score, 8_000);
     assert_eq!(last_event_is_snapshot_checkpoint(&env, &seller), Some(snap));
 }
 
@@ -3599,20 +3628,20 @@ fn record_review_updates_snapshot_once_and_rejects_duplicates_without_recount() 
     let hash = BytesN::from_array(&env, &[1u8; 32]);
 
     client.record_review(&buyer, &seller, &400u64, &60u32, &hash, &true);
-    assert_eq!(client.get_snapshot_score(&seller), (60, 1));
+    assert_eq!(client.get_snapshot_score(&seller), (6_000, 1));
     assert!(last_event_is_snapshot_checkpoint(&env, &seller).is_some());
 
     // Within the weekly interval the review is buffered, not checkpointed.
     env.ledger().with_mut(|l| l.sequence_number += 10);
     client.record_review(&buyer, &seller, &401u64, &100u32, &hash, &true);
-    assert_eq!(client.get_snapshot_score(&seller), (160, 2));
+    assert_eq!(client.get_snapshot_score(&seller), (16_000, 2));
     assert_eq!(client.get_reputation_snapshot(&seller).unwrap().review_count, 1);
     assert!(last_event_is_snapshot_checkpoint(&env, &seller).is_none());
 
     // A duplicate commitment fails and must not touch the totals.
     let dup = client.try_record_review(&buyer, &seller, &401u64, &20u32, &hash, &true);
     assert_eq!(dup, Err(Ok(ReputationError::DuplicateReviewCommitment)));
-    assert_eq!(client.get_snapshot_score(&seller), (160, 2));
+    assert_eq!(client.get_snapshot_score(&seller), (16_000, 2));
 }
 
 // --- Ranked discovery index (get_ranked_merchants) ---
