@@ -53,6 +53,7 @@ mod test {
                 max_spend_per_session: 100,
                 valid_until_ledger: 1_720,
                 expires_at: 99_000,
+                granted_scopes: crate::OperationScope::AllOperations as u32,
             },
         );
 
@@ -151,6 +152,7 @@ mod test {
                     max_spend_per_session: 1,
                     valid_until_ledger: 99,
                     expires_at: 99_000,
+                    granted_scopes: crate::OperationScope::AllOperations as u32,
                 },
             ),
             Err(Ok(PermissionError::Expired))
@@ -163,6 +165,7 @@ mod test {
                     max_spend_per_session: 1,
                     valid_until_ledger: 100 + MAX_SESSION_WINDOW_LEDGERS + 1,
                     expires_at: 99_000,
+                    granted_scopes: crate::OperationScope::AllOperations as u32,
                 },
             ),
             Err(Ok(PermissionError::InvalidParam))
@@ -175,6 +178,7 @@ mod test {
                     max_spend_per_session: 0,
                     valid_until_ledger: 100,
                     expires_at: 99_000,
+                    granted_scopes: crate::OperationScope::AllOperations as u32,
                 },
             ),
             Err(Ok(PermissionError::InvalidParam))
@@ -195,6 +199,7 @@ mod test {
             max_spend_per_session: 100,
             valid_until_ledger: 9_999,
             expires_at,
+            granted_scopes: crate::OperationScope::AllOperations as u32,
         };
 
         // Exactly at expiry → rejected.
@@ -234,6 +239,7 @@ mod test {
                 max_spend_per_session: 200,
                 valid_until_ledger: 1_000,
                 expires_at: 9_000, // well in the future
+                granted_scopes: crate::OperationScope::AllOperations as u32,
             },
         );
 
@@ -272,6 +278,7 @@ mod test {
                 max_spend_per_session: 200,
                 valid_until_ledger: 500 + MAX_SESSION_WINDOW_LEDGERS, // ledger expiry is far away
                 expires_at: 2_000, // but timestamp expiry is near
+                granted_scopes: crate::OperationScope::AllOperations as u32,
             },
         );
 
@@ -328,6 +335,7 @@ mod test {
                     max_spend_per_session: 100,
                     valid_until_ledger: 1_000,
                     expires_at: 5_000,
+                    granted_scopes: crate::OperationScope::AllOperations as u32,
                 },
             ),
             Err(Ok(PermissionError::SessionExpired))
@@ -342,6 +350,7 @@ mod test {
                     max_spend_per_session: 100,
                     valid_until_ledger: 1_000,
                     expires_at: 4_999,
+                    granted_scopes: crate::OperationScope::AllOperations as u32,
                 },
             ),
             Err(Ok(PermissionError::SessionExpired))
@@ -356,6 +365,7 @@ mod test {
                     max_spend_per_session: 100,
                     valid_until_ledger: 1_000,
                     expires_at: 5_001,
+                    granted_scopes: crate::OperationScope::AllOperations as u32,
                 },
             ),
             Ok(Ok(()))
@@ -5625,6 +5635,110 @@ mod test {
         assert_eq!(
             client.try_set_rolling_window_limit(&admin, &0, &1_000),
             Err(Ok(PermissionError::InvalidParam))
+        );
+    }
+}
+
+#[cfg(test)]
+mod operation_scope_tests {
+    use crate::{OperationScope, PermissionError, PermissionsContract, PermissionsContractClient,
+        SessionKeyConfig};
+    use soroban_sdk::{testutils::{Address as _, Ledger}, Address, Env, Symbol};
+
+    #[test]
+    fn session_key_enforces_granular_operation_scope() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1);
+        let owner = Address::generate(&env);
+        let session = Address::generate(&env);
+        let merchant = Address::generate(&env);
+        let target = Address::generate(&env);
+        let contract_id = env.register(PermissionsContract, ());
+        let client = PermissionsContractClient::new(&env, &contract_id);
+
+        client.grant_ephemeral_session(
+            &owner,
+            &SessionKeyConfig {
+                session_key: session.clone(),
+                max_spend_per_session: 100,
+                valid_until_ledger: 100,
+                expires_at: 100,
+                granted_scopes: OperationScope::FundEscrow as u32,
+            },
+        );
+
+        assert_eq!(
+            client.try_can_spend_scoped(
+                &owner,
+                &session,
+                &10,
+                &merchant,
+                &Some(target.clone()),
+                &Some(Symbol::new(&env, "fund_escrow")),
+            ),
+            Ok(Ok(()))
+        );
+        assert_eq!(
+            client.try_can_spend_scoped(
+                &owner,
+                &session,
+                &10,
+                &merchant,
+                &Some(target.clone()),
+                &Some(Symbol::new(&env, "confirm_delivery")),
+            ),
+            Err(Ok(PermissionError::UnauthorizedScope))
+        );
+        assert_eq!(
+            client.try_can_spend_scoped(
+                &owner,
+                &session,
+                &10,
+                &merchant,
+                &Some(target),
+                &Some(Symbol::new(&env, "update_admin")),
+            ),
+            Err(Ok(PermissionError::UnauthorizedScope))
+        );
+    }
+
+    #[test]
+    fn session_scope_rejects_missing_operation_and_invalid_masks() {
+        let env = Env::default();
+        env.mock_all_auths();
+        env.ledger().set_timestamp(1);
+        let owner = Address::generate(&env);
+        let session = Address::generate(&env);
+        let client = PermissionsContractClient::new(&env, &env.register(PermissionsContract, ()));
+
+        assert_eq!(
+            client.try_grant_ephemeral_session(
+                &owner,
+                &SessionKeyConfig {
+                    session_key: session.clone(),
+                    max_spend_per_session: 100,
+                    valid_until_ledger: 100,
+                    expires_at: 100,
+                    granted_scopes: 0,
+                },
+            ),
+            Err(Ok(PermissionError::InvalidParam))
+        );
+
+        client.grant_ephemeral_session(
+            &owner,
+            &SessionKeyConfig {
+                session_key: session.clone(),
+                max_spend_per_session: 100,
+                valid_until_ledger: 100,
+                expires_at: 100,
+                granted_scopes: OperationScope::FundEscrow as u32,
+            },
+        );
+        assert_eq!(
+            client.try_can_spend(&owner, &session, &10, &Address::generate(&env)),
+            Err(Ok(PermissionError::UnauthorizedScope))
         );
     }
 }
